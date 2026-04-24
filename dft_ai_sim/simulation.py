@@ -9,7 +9,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 import pandas as pd
 
-from .ai_module import build_ai_provider
+from .ai_module import build_ai_provider, clear_runtime_events, pop_runtime_events
 from .config import get_scenario_matrix
 from .dynamics import (
     build_comparison_matrix,
@@ -290,6 +290,46 @@ def run_all_subjects(
             ai_provider=provider,
         )
 
+    ai_mode_name = str(getattr(config, "ai_mode", "rule")).strip().lower()
+    if ai_mode_name == "llm":
+        clear_runtime_events()
+
+    last_progress_line = ""
+
+    def _drain_llm_events() -> None:
+        nonlocal last_progress_line
+        if ai_mode_name != "llm":
+            return
+        events = pop_runtime_events(max_items=120)
+        if not events:
+            return
+        for ev in events:
+            sid = ev.get("subject_id", "")
+            rnd = ev.get("round_t", "")
+            signal = ev.get("signal", "")
+            status = ev.get("status", "")
+            attempt = ev.get("attempt", "")
+            provider = ev.get("provider", "")
+            text = ev.get("text", "")
+            detail = ev.get("detail", "")
+            msg = (
+                f"[LLM][{ev.get('ts', '')}] sid={sid} round={rnd} signal={signal} "
+                f"status={status} attempt={attempt} provider={provider}"
+            )
+            if text:
+                msg += f" | text={text}"
+            if detail:
+                msg += f" | detail={detail}"
+            print("\n" + msg, end="", flush=True)
+        if last_progress_line:
+            print("\r" + last_progress_line, end="", flush=True)
+
+    def _print_progress(extra: str = "") -> None:
+        nonlocal last_progress_line
+        last_progress_line = _build_subject_progress_line(done_count, total_subjects, started_at) + extra
+        print("\r" + last_progress_line, end="", flush=True)
+        _drain_llm_events()
+
     print(f"Running simulation with num_workers={num_workers}, total_subjects={total_subjects}")
     if stop_file_path is not None:
         print(
@@ -306,13 +346,7 @@ def run_all_subjects(
                 break
 
             current_sid = int(row.get("subject_id", -1))
-            print(
-                "\r"
-                + _build_subject_progress_line(done_count, total_subjects, started_at)
-                + f" | current_subject_id={current_sid} | status=running",
-                end="",
-                flush=True,
-            )
+            _print_progress(f" | current_subject_id={current_sid} | status=running")
             try:
                 try:
                     final_result, trajectory_logs, ai_logs = run_single_subject_simulation(
@@ -342,7 +376,7 @@ def run_all_subjects(
                 break
 
             done_count += 1
-            print("\r" + _build_subject_progress_line(done_count, total_subjects, started_at), end="", flush=True)
+            _print_progress("")
         print()
     else:
         future_to_row: Dict[object, pd.Series] = {}
@@ -410,11 +444,7 @@ def run_all_subjects(
                 if interrupted:
                     extra += " | stopping=on"
 
-                print(
-                    "\r" + _build_subject_progress_line(done_count, total_subjects, started_at) + extra,
-                    end="",
-                    flush=True,
-                )
+                _print_progress(extra)
 
                 if interrupted and not pending:
                     break
@@ -431,6 +461,8 @@ def run_all_subjects(
             # 优雅停止：若中断则不再等待剩余任务；否则正常等待收尾。
             executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
         print()
+
+    _drain_llm_events()
 
     if interrupted:
         print(

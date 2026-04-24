@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+from collections import deque
 import json
 import re
 import threading
@@ -15,6 +16,29 @@ from .config import ATTRIBUTE_NAMES, get_scenario_matrix
 
 _LLM_SEMAPHORE_LOCK = threading.Lock()
 _LLM_SEMAPHORE_POOL: Dict[str, Tuple[int, threading.BoundedSemaphore]] = {}
+_RUNTIME_EVENT_LOCK = threading.Lock()
+_RUNTIME_EVENTS = deque(maxlen=5000)
+
+
+def _push_runtime_event(event: Dict[str, object]) -> None:
+    with _RUNTIME_EVENT_LOCK:
+        _RUNTIME_EVENTS.append(dict(event))
+
+
+def pop_runtime_events(max_items: int = 100) -> List[Dict[str, object]]:
+    if max_items <= 0:
+        return []
+    out: List[Dict[str, object]] = []
+    with _RUNTIME_EVENT_LOCK:
+        n = min(max_items, len(_RUNTIME_EVENTS))
+        for _ in range(n):
+            out.append(_RUNTIME_EVENTS.popleft())
+    return out
+
+
+def clear_runtime_events() -> None:
+    with _RUNTIME_EVENT_LOCK:
+        _RUNTIME_EVENTS.clear()
 
 
 def _is_waitable_llm_exception(exc: Exception) -> bool:
@@ -351,7 +375,37 @@ class LLMProviderBase(BaseAIProvider, ABC):
         """Return dict with keys: text, token_usage(optional)."""
         raise NotImplementedError
 
-    def _call_llm_with_retry(self, prompt_text: str) -> Dict[str, object]:
+    def _emit_runtime_event(
+        self,
+        llm_context: Dict[str, object] | None,
+        status: str,
+        attempt: int,
+        text: str = "",
+        detail: str = "",
+    ) -> None:
+        ctx = llm_context or {}
+        preview = str(text).replace("\r", " ").replace("\n", " ").strip()[:220]
+        detail_preview = str(detail).replace("\r", " ").replace("\n", " ").strip()[:220]
+        _push_runtime_event(
+            {
+                "ts": time.strftime("%H:%M:%S"),
+                "provider": self.provider_name,
+                "model": self.model_name,
+                "subject_id": ctx.get("subject_id", ""),
+                "round_t": ctx.get("round_t", ""),
+                "signal": ctx.get("signal", ""),
+                "status": status,
+                "attempt": attempt,
+                "text": preview,
+                "detail": detail_preview,
+            }
+        )
+
+    def _call_llm_with_retry(
+        self,
+        prompt_text: str,
+        llm_context: Dict[str, object] | None = None,
+    ) -> Dict[str, object]:
         max_retries = int(max(0, self.config.llm_max_retries))
         backoff = float(max(0.0, self.config.llm_retry_backoff_sec))
         wait_floor = float(max(0.0, getattr(self.config, "llm_rate_limit_wait_sec", 0.0)))
@@ -365,14 +419,33 @@ class LLMProviderBase(BaseAIProvider, ABC):
             try:
                 payload = self._send_prompt(prompt_text)
                 payload["attempt"] = attempt + 1
+                self._emit_runtime_event(
+                    llm_context=llm_context,
+                    status="success",
+                    attempt=attempt + 1,
+                    text=str(payload.get("text", "")),
+                )
                 return payload
             except Exception as exc:
                 last_exc = exc
+                waitable = _is_waitable_llm_exception(exc)
                 if attempt >= max_retries:
+                    self._emit_runtime_event(
+                        llm_context=llm_context,
+                        status="failed",
+                        attempt=attempt + 1,
+                        detail=str(exc),
+                    )
                     break
                 sleep_sec = backoff * (attempt + 1) if backoff > 0 else 0.0
-                if _is_waitable_llm_exception(exc):
+                if waitable:
                     sleep_sec = max(sleep_sec, wait_floor)
+                self._emit_runtime_event(
+                    llm_context=llm_context,
+                    status="retry_wait" if waitable else "retry",
+                    attempt=attempt + 1,
+                    detail=f"{exc} | sleep={sleep_sec:.2f}s",
+                )
                 if sleep_sec > 0:
                     time.sleep(sleep_sec)
             finally:
@@ -446,11 +519,23 @@ class LLMProviderBase(BaseAIProvider, ABC):
             },
         )
 
-        resp = self._call_llm_with_retry(prompt)
+        llm_context = {
+            "subject_id": subject_state.get("subject_id", ""),
+            "round_t": round_t,
+            "signal": "attribute_salience",
+        }
+        resp = self._call_llm_with_retry(prompt, llm_context=llm_context)
         raw_text = str(resp.get("text", ""))
         try:
             value = self._parse_salience(raw_text)
         except Exception as exc:
+            self._emit_runtime_event(
+                llm_context=llm_context,
+                status="parse_error",
+                attempt=int(resp.get("attempt", 1)),
+                text=raw_text,
+                detail=str(exc),
+            )
             raise ValueError(f"LLM salience parse error: {exc}. raw={raw_text[:400]}") from exc
         return value, {
             "prompt_file": "attribute_salience_prompt.md",
@@ -469,11 +554,23 @@ class LLMProviderBase(BaseAIProvider, ABC):
                 "options_text": _format_options_text(self.scenario_config),
             },
         )
-        resp = self._call_llm_with_retry(prompt)
+        llm_context = {
+            "subject_id": subject_state.get("subject_id", ""),
+            "round_t": round_t,
+            "signal": "option_scores",
+        }
+        resp = self._call_llm_with_retry(prompt, llm_context=llm_context)
         raw_text = str(resp.get("text", ""))
         try:
             value = self._parse_option_scores(raw_text)
         except Exception as exc:
+            self._emit_runtime_event(
+                llm_context=llm_context,
+                status="parse_error",
+                attempt=int(resp.get("attempt", 1)),
+                text=raw_text,
+                detail=str(exc),
+            )
             raise ValueError(f"LLM option score parse error: {exc}. raw={raw_text[:400]}") from exc
         return value, {
             "prompt_file": "option_scores_prompt.md",
@@ -497,11 +594,23 @@ class LLMProviderBase(BaseAIProvider, ABC):
                 "M_t_ai": json.dumps(m_t_ai.tolist(), ensure_ascii=False),
             },
         )
-        resp = self._call_llm_with_retry(prompt)
+        llm_context = {
+            "subject_id": subject_state.get("subject_id", ""),
+            "round_t": round_t,
+            "signal": "confidence",
+        }
+        resp = self._call_llm_with_retry(prompt, llm_context=llm_context)
         raw_text = str(resp.get("text", ""))
         try:
             value = self._parse_scalar(raw_text, "confidence")
         except Exception as exc:
+            self._emit_runtime_event(
+                llm_context=llm_context,
+                status="parse_error",
+                attempt=int(resp.get("attempt", 1)),
+                text=raw_text,
+                detail=str(exc),
+            )
             raise ValueError(f"LLM confidence parse error: {exc}. raw={raw_text[:400]}") from exc
         return value, {
             "prompt_file": "confidence_prompt.md",
@@ -534,6 +643,10 @@ class DeepSeekProvider(LLMProviderBase):
         return self.config.deepseek_model
 
     def _send_prompt(self, prompt_text: str) -> Dict[str, object]:
+        thinking_type = str(getattr(self.config, "deepseek_thinking_type", "disabled")).strip().lower()
+        if thinking_type not in {"enabled", "disabled"}:
+            thinking_type = "disabled"
+
         resp = self._client.chat.completions.create(
             model=self.config.deepseek_model,
             messages=[
@@ -542,6 +655,7 @@ class DeepSeekProvider(LLMProviderBase):
             ],
             stream=False,
             temperature=float(self.config.llm_temperature),
+            extra_body={"thinking": {"type": thinking_type}},
             timeout=float(self.config.llm_timeout_sec),
         )
         text = (resp.choices[0].message.content or "").strip()

@@ -161,7 +161,9 @@ class SimulationConfig:
     # DeepSeek
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-chat"
+    deepseek_model: str = "deepseek-v4-flash"
+    # DeepSeek 思考模式开关：enabled | disabled
+    deepseek_thinking_type: str = "disabled"
 
     # MiniMax via OpenAI-compatible API
     minimax_openai_api_key: str = ""
@@ -274,6 +276,9 @@ def load_config_from_env(config: SimulationConfig, env_file: str | Path = ".env"
     config.deepseek_api_key = os.getenv("DEEPSEEK_API_KEY", config.deepseek_api_key)
     config.deepseek_base_url = os.getenv("DEEPSEEK_BASE_URL", config.deepseek_base_url)
     config.deepseek_model = os.getenv("DEEPSEEK_MODEL", config.deepseek_model)
+    config.deepseek_thinking_type = os.getenv(
+        "DEEPSEEK_THINKING_TYPE", config.deepseek_thinking_type
+    ).strip().lower()
 
     config.minimax_openai_api_key = os.getenv(
         "MINIMAX_OPENAI_API_KEY", config.minimax_openai_api_key

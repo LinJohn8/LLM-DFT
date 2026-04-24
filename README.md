@@ -43,13 +43,15 @@ F:\AIWork\LLM_DFT
 
 运行 `main.py` 时：
 - 输出根目录固定为 `outputs/`
-- 每次运行自动创建新子目录：`output1`、`output2`、`output3` ...
+- 每次运行自动创建新子目录：`outputN_模型标签`
+  - 例如：`output1_rule`、`output2_llm-deepseek`、`output3_llm-minimax_openai`
 
 每个 `outputN` 内关键文件：
 
 ```text
 outputN/
 ├─ config_used.json
+├─ run_profile.txt
 ├─ final_results/final_results.csv
 ├─ trajectory_logs/trajectory_logs.csv
 ├─ trajectory_logs/trajectory_logs_long.csv
@@ -126,6 +128,10 @@ LLM 模式（希望走 DeepSeek）：
 .\.venv\Scripts\python main.py --ai-mode llm --llm-provider deepseek
 ```
 
+DeepSeek 默认配置已改为：
+- `DEEPSEEK_MODEL=deepseek-v4-flash`
+- `DEEPSEEK_THINKING_TYPE=disabled`（非思考模式）
+
 LLM 模式（希望走 MiniMax OpenAI 兼容）：
 
 ```bash
@@ -133,6 +139,11 @@ LLM 模式（希望走 MiniMax OpenAI 兼容）：
 ```
 
 说明：当 `--llm-provider` 与 key 优先策略冲突时，代码会按 key 策略重选并在终端提示。
+运行时终端会显示按样本数统计的进度条（done/total、速度、ETA）。
+`llm` 模式会显示心跳状态（`running/queued/active_ids`），即使某些样本长时间未完成，也能看到当前正在执行哪些样本。
+`llm` 模式下进度条下方还会输出每次 LLM 调用状态行（`success/retry_wait/failed/parse_error`），并附带该次返回文本或错误摘要（截断展示）。
+样本级并行线程 `NUM_WORKERS` 默认是 `2`，可在 `.env` 中修改，或用 `--num-workers` 临时覆盖。
+运行中支持“优雅中断并保存已完成数据”：`Ctrl+C` 或 Stop File（见下文）。
 
 常用完整参数示例：
 
@@ -141,10 +152,51 @@ LLM 模式（希望走 MiniMax OpenAI 兼容）：
   --env-file .env \
   --input-csv "F:\AIWork\LLM_DFT\data_source\Wellbeing_and_lifestyle_data_Kaggle_sorted.csv" \
   --max-subjects 200 \
+  --num-workers 4 \
+  --stop-file .stop_run \
   --max-rounds 25 \
   --decision-threshold 0.85 \
   --prompt-version v1
 ```
+
+### 4.2.1 中途停止并保存（Graceful Stop）
+
+方式 A：`Ctrl + C`
+- 在主终端按 `Ctrl + C`，程序会停止继续提交新样本，并保存已完成样本的中间结果。
+
+方式 B：Stop File（推荐）
+- 在 `.env` 中设置（默认）：
+
+```text
+STOP_SIGNAL_FILE=.stop_run
+```
+
+- 运行过程中，另开一个终端在项目目录创建该文件：
+
+```powershell
+Set-Content -Path .stop_run -Value "stop"
+```
+
+- 主程序检测到后会进入 graceful stop，并保存部分结果。
+- 下次运行前删除 stop 文件：
+
+```powershell
+Remove-Item -LiteralPath .stop_run
+```
+
+### 4.2.2 LLM 并发等待机制（防止并发超限）
+
+当你样本线程较多（如 `NUM_WORKERS=8`），但 LLM 供应商允许并发较低（如 `5`）时，配置：
+
+```text
+LLM_MAX_CONCURRENCY=5
+LLM_RATE_LIMIT_WAIT_SEC=8.0
+```
+
+机制说明：
+- 同一 provider 的 LLM 请求共享并发令牌，超过上限会自动等待排队。
+- 对 `429` / `rate limit` / `concurrency` / `too many requests` 等错误，会自动等待后重试。
+- 对 JSON 解析/格式类错误，会给出明确报错（便于定位 prompt 或输出格式问题）。
 
 ### 4.3 可视化入口（vis_main.py）
 
@@ -157,7 +209,7 @@ LLM 模式（希望走 MiniMax OpenAI 兼容）：
 直接指定：
 
 ```bash
-.\.venv\Scripts\python vis_main.py --run-folder output2 --subject-id 1
+.\.venv\Scripts\python vis_main.py --run-folder output2_rule --subject-id 1
 ```
 
 图窗交互功能（新版）：
@@ -287,10 +339,10 @@ copy .env.sample .env
 .\.venv\Scripts\python vis_main.py
 ```
 
-4. 查看指定一次运行（例如 `output2`）
+4. 查看指定一次运行（例如 `output2_rule`）
 
 ```bash
-.\.venv\Scripts\python vis_main.py --run-folder output1
+.\.venv\Scripts\python vis_main.py --run-folder output1_rule
 ```
 
 5. 常见失败提示

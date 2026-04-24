@@ -693,6 +693,8 @@ def save_run_profile_txt(config, scenario_config: Dict[str, object], output_dir:
         f"model_tag: {model_tag}",
         f"ai_mode: {ai_mode}",
         f"llm_provider: {llm_provider}",
+        f"deepseek_model: {getattr(config, 'deepseek_model', '')}",
+        f"deepseek_thinking_type: {getattr(config, 'deepseek_thinking_type', '')}",
         f"scenario_name: {getattr(config, 'scenario_name', '')}",
         f"option_names: {', '.join(option_names)}",
         f"decision_threshold: {float(getattr(config, 'decision_threshold', 0.0)):.6f}",
