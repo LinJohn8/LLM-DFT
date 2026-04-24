@@ -222,6 +222,45 @@ copy .env.sample .env
 
 ---
 
+## 5.1 Prompt 在哪里改（LLM 评估提示词）
+
+如果你要改“让 AI 怎么评估”的提示词，直接修改下面 3 个文件：
+
+```text
+dft_ai_sim/prompts/attribute_salience_prompt.md
+dft_ai_sim/prompts/option_scores_prompt.md
+dft_ai_sim/prompts/confidence_prompt.md
+```
+
+对应关系：
+- `attribute_salience_prompt.md`：生成 `A_t_ai`（属性强调）
+- `option_scores_prompt.md`：生成 `M_t_ai`（方案评分参考）
+- `confidence_prompt.md`：生成 `Q_t_ai`（单一可采信度置信分）
+
+加载逻辑位置：
+- `dft_ai_sim/ai_module.py` 中 `_load_prompt_template()` 会从 `dft_ai_sim/prompts/` 读取模板。
+- LLM 模式下每轮会自动填充占位符：
+  - `{subject_profile}`
+  - `{options_text}`
+  - `{A_t_ai}`
+  - `{M_t_ai}`
+
+注意：
+- 只要使用 `--ai-mode llm`，修改后的 prompt 会立即生效（无需改核心算法代码）。
+- `--prompt-version vX` 只是日志标记，方便你区分实验批次，不会自动切换到别的 prompt 文件。
+
+示例（修改 prompt 后直接运行）：
+
+```bash
+.\.venv\Scripts\python main.py --ai-mode llm --prompt-version v2
+```
+
+建议：
+- 保持“只输出 JSON”的约束不变，避免解析失败。
+- 如果改了 option 命名（例如不是 `Option_A/B/C`），`option_scores_prompt.md` 里建议也同步改成与当前场景一致的命名风格。
+
+---
+
 ## 6. 常见流程（推荐）
 
 1. 仅跑规则模式（最快起步，不需要 key）
