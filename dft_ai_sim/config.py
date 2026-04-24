@@ -1,0 +1,379 @@
+﻿from __future__ import annotations
+
+import copy
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+ATTRIBUTE_NAMES: List[str] = [
+    "health",
+    "social",
+    "achievement",
+    "emotion",
+    "resource",
+]
+
+ATTRIBUTE_MAPPING: Dict[str, List[str]] = {
+    "health": ["FRUITS_VEGGIES", "BMI_RANGE", "DAILY_STEPS", "SLEEP_HOURS", "WEEKLY_MEDITATION"],
+    "social": ["CORE_CIRCLE", "SUPPORTING_OTHERS", "SOCIAL_NETWORK", "DONATION", "PLACES_VISITED"],
+    "achievement": ["ACHIEVEMENT", "TODO_COMPLETED", "FLOW", "PERSONAL_AWARDS", "LIVE_VISION"],
+    "emotion": ["DAILY_STRESS", "DAILY_SHOUTING", "LOST_VACATION", "TIME_FOR_PASSION"],
+    "resource": ["SUFFICIENT_INCOME", "AGE_RESOURCE"],
+}
+
+NEGATIVE_COLUMNS: List[str] = ["DAILY_STRESS", "DAILY_SHOUTING", "LOST_VACATION"]
+
+# ===== Pre-run Scenario Library =====
+# 最推荐修改区域：直接改 option 名称/描述/profile 即可做新实验，
+# 不会改变论文核心动态机制。
+SCENARIO_LIBRARY: Dict[str, Dict[str, object]] = {
+    "wellbeing_default": {
+        "attribute_names": ATTRIBUTE_NAMES,
+        "options": [
+            {
+                "name": "Option_A",
+                "description": "High-achievement / high-resource / high-pressure profile",
+                "profile": {
+                    "health": 0.58,
+                    "social": 0.45,
+                    "achievement": 0.90,
+                    "emotion": 0.35,
+                    "resource": 0.88,
+                },
+            },
+            {
+                "name": "Option_B",
+                "description": "Balanced profile",
+                "profile": {
+                    "health": 0.72,
+                    "social": 0.68,
+                    "achievement": 0.70,
+                    "emotion": 0.70,
+                    "resource": 0.70,
+                },
+            },
+            {
+                "name": "Option_C",
+                "description": "Social / passion / low-pressure profile",
+                "profile": {
+                    "health": 0.66,
+                    "social": 0.86,
+                    "achievement": 0.56,
+                    "emotion": 0.88,
+                    "resource": 0.58,
+                },
+            },
+        ],
+    },
+    "career_paths_example": {
+        "attribute_names": ATTRIBUTE_NAMES,
+        "options": [
+            {
+                "name": "BigTech",
+                "description": "High pay, high workload, fast growth",
+                "profile": {
+                    "health": 0.45,
+                    "social": 0.40,
+                    "achievement": 0.90,
+                    "emotion": 0.35,
+                    "resource": 0.92,
+                },
+            },
+            {
+                "name": "PublicService",
+                "description": "Stable, moderate growth, balanced lifestyle",
+                "profile": {
+                    "health": 0.72,
+                    "social": 0.62,
+                    "achievement": 0.62,
+                    "emotion": 0.76,
+                    "resource": 0.72,
+                },
+            },
+            {
+                "name": "Freelance",
+                "description": "Flexible and autonomous, higher uncertainty",
+                "profile": {
+                    "health": 0.66,
+                    "social": 0.74,
+                    "achievement": 0.68,
+                    "emotion": 0.70,
+                    "resource": 0.52,
+                },
+            },
+        ],
+    },
+}
+
+
+@dataclass
+class SimulationConfig:
+    """Centralized configuration for the human-AI DFT simulation project."""
+
+    # ===== Pre-run configurable parameters (safe quick experiment controls) =====
+    scenario_name: str = "wellbeing_default"
+    decision_threshold: float = 0.85
+    max_rounds: int = 25
+    # 0 表示处理全部样本（ALL）
+    max_subjects: int = 0
+    # rule | llm
+    ai_mode: str = "rule"
+    random_seed: int = 42
+
+    # ===== Method parameters (do not change for quick experiment) =====
+    gamma_h: float = 0.25
+    lambda_h: float = 0.50
+    beta_0: float = 0.35
+    phi_h: float = 0.78
+    theta_h: float = 0.45
+    noise_scale: float = 0.08
+
+    uncertainty_diff_weight: float = 0.55
+    uncertainty_conf_weight: float = 0.30
+    uncertainty_history_weight: float = 0.15
+
+    ai_salience_round_decay: float = 0.85
+    ai_confidence_temperature: float = 6.0
+
+    min_attention: float = 1e-8
+    csv_encoding: str = "utf-8"
+
+    # AI provider/runtime control
+    llm_provider: str = "deepseek"  # deepseek | minimax_openai | minimax_anthropic
+    llm_fallback_to_rule: bool = True
+    prompt_version: str = "v1"
+
+    # LLM runtime controls
+    llm_timeout_sec: int = 60
+    llm_max_retries: int = 3
+    llm_retry_backoff_sec: float = 1.5
+    llm_temperature: float = 0.2
+
+    # DeepSeek
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-chat"
+
+    # MiniMax via OpenAI-compatible API
+    minimax_openai_api_key: str = ""
+    minimax_openai_base_url: str = ""
+    minimax_openai_model: str = "MiniMax-M2.7"
+    minimax_reasoning_split: bool = True
+
+    # MiniMax via Anthropic-compatible API
+    minimax_anthropic_api_key: str = ""
+    minimax_anthropic_base_url: str = ""
+    minimax_anthropic_model: str = "MiniMax-M2.7"
+    minimax_anthropic_max_tokens: int = 1000
+
+    default_input_csv: str = str(
+        Path("data_source") / "Wellbeing_and_lifestyle_data_Kaggle_sorted.csv"
+    )
+    default_output_dir: str = "outputs"
+
+    def to_dict(self) -> Dict[str, object]:
+        """Convert dataclass config into a JSON-serializable dictionary."""
+        return asdict(self)
+
+    def to_safe_dict(self) -> Dict[str, object]:
+        """Return config dict with secrets redacted for artifact export."""
+        data = asdict(self)
+        for key in [
+            "deepseek_api_key",
+            "minimax_openai_api_key",
+            "minimax_anthropic_api_key",
+        ]:
+            if data.get(key):
+                data[key] = "***REDACTED***"
+        return data
+
+
+def _parse_bool(raw: str | None, default: bool) -> bool:
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in {"1", "true", "yes", "y", "on"}:
+        return True
+    if val in {"0", "false", "no", "n", "off"}:
+        return False
+    return default
+
+
+def _parse_int(raw: str | None, default: int) -> int:
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except Exception:
+        return default
+
+
+def _parse_float(raw: str | None, default: float) -> float:
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except Exception:
+        return default
+
+
+def load_config_from_env(config: SimulationConfig, env_file: str | Path = ".env") -> SimulationConfig:
+    """
+    功能说明:
+    从 .env / 环境变量加载配置覆盖。
+
+    输入参数说明:
+    - config: 基础配置对象。
+    - env_file: .env 文件路径。
+
+    输出说明:
+    - 返回覆盖后的配置对象。
+
+    核心逻辑说明:
+    - 尝试使用 python-dotenv 读取 env_file。
+    - 再从 os.environ 抽取关键字段覆盖到配置对象。
+    """
+    env_path = Path(env_file)
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(dotenv_path=env_path if env_path.exists() else None, override=False)
+    except Exception:
+        # 若未安装 python-dotenv，仍允许直接使用系统环境变量。
+        pass
+
+    config.ai_mode = os.getenv("AI_MODE", config.ai_mode).strip().lower()
+    config.llm_provider = os.getenv("LLM_PROVIDER", config.llm_provider).strip().lower()
+    config.llm_fallback_to_rule = _parse_bool(
+        os.getenv("LLM_FALLBACK_TO_RULE"), config.llm_fallback_to_rule
+    )
+    config.prompt_version = os.getenv("PROMPT_VERSION", config.prompt_version)
+
+    config.llm_timeout_sec = _parse_int(os.getenv("LLM_TIMEOUT_SEC"), config.llm_timeout_sec)
+    config.llm_max_retries = _parse_int(os.getenv("LLM_MAX_RETRIES"), config.llm_max_retries)
+    config.llm_retry_backoff_sec = _parse_float(
+        os.getenv("LLM_RETRY_BACKOFF_SEC"), config.llm_retry_backoff_sec
+    )
+    config.llm_temperature = _parse_float(os.getenv("LLM_TEMPERATURE"), config.llm_temperature)
+
+    config.deepseek_api_key = os.getenv("DEEPSEEK_API_KEY", config.deepseek_api_key)
+    config.deepseek_base_url = os.getenv("DEEPSEEK_BASE_URL", config.deepseek_base_url)
+    config.deepseek_model = os.getenv("DEEPSEEK_MODEL", config.deepseek_model)
+
+    config.minimax_openai_api_key = os.getenv(
+        "MINIMAX_OPENAI_API_KEY", config.minimax_openai_api_key
+    )
+    config.minimax_openai_base_url = os.getenv(
+        "MINIMAX_OPENAI_BASE_URL", config.minimax_openai_base_url
+    )
+    config.minimax_openai_model = os.getenv("MINIMAX_OPENAI_MODEL", config.minimax_openai_model)
+    config.minimax_reasoning_split = _parse_bool(
+        os.getenv("MINIMAX_REASONING_SPLIT"), config.minimax_reasoning_split
+    )
+
+    config.minimax_anthropic_api_key = os.getenv(
+        "MINIMAX_ANTHROPIC_API_KEY", config.minimax_anthropic_api_key
+    )
+    config.minimax_anthropic_base_url = os.getenv(
+        "MINIMAX_ANTHROPIC_BASE_URL", config.minimax_anthropic_base_url
+    )
+    config.minimax_anthropic_model = os.getenv(
+        "MINIMAX_ANTHROPIC_MODEL", config.minimax_anthropic_model
+    )
+    config.minimax_anthropic_max_tokens = _parse_int(
+        os.getenv("MINIMAX_ANTHROPIC_MAX_TOKENS"), config.minimax_anthropic_max_tokens
+    )
+
+    config.decision_threshold = _parse_float(
+        os.getenv("DECISION_THRESHOLD"), config.decision_threshold
+    )
+    config.max_rounds = _parse_int(os.getenv("MAX_ROUNDS"), config.max_rounds)
+    config.max_subjects = _parse_int(os.getenv("MAX_SUBJECTS"), config.max_subjects)
+    config.random_seed = _parse_int(os.getenv("RANDOM_SEED"), config.random_seed)
+    config.scenario_name = os.getenv("SCENARIO_NAME", config.scenario_name).strip()
+
+    if config.max_subjects < 0:
+        config.max_subjects = 0
+
+    return config
+
+
+def _validate_scenario_config(scenario_config: Dict[str, object]) -> Dict[str, object]:
+    """Validate scenario structure and score ranges."""
+    attribute_names = list(scenario_config.get("attribute_names", ATTRIBUTE_NAMES))
+    options = list(scenario_config.get("options", []))
+    if not options:
+        raise ValueError("Scenario config must contain at least one option.")
+
+    attr_set = set(attribute_names)
+    if attr_set != set(ATTRIBUTE_NAMES):
+        raise ValueError(
+            f"Scenario attributes must exactly match {ATTRIBUTE_NAMES}, got {attribute_names}."
+        )
+
+    for option in options:
+        name = option.get("name", "")
+        profile = option.get("profile", {})
+        if not isinstance(profile, dict):
+            raise ValueError(f"Option '{name}' profile must be a dict.")
+        missing = [a for a in attribute_names if a not in profile]
+        if missing:
+            raise ValueError(f"Option '{name}' missing attributes: {missing}")
+        for attr in attribute_names:
+            val = float(profile[attr])
+            if val < 0.0 or val > 1.0:
+                raise ValueError(
+                    f"Option '{name}' attribute '{attr}' must be in [0,1], got {val}."
+                )
+            profile[attr] = val
+    scenario_config["attribute_names"] = attribute_names
+    scenario_config["options"] = options
+    return scenario_config
+
+
+def build_scenario_config(scenario_name: str = "wellbeing_default") -> Dict[str, object]:
+    """
+    Build modular decision scenario by scenario_name.
+
+    使用说明:
+    - 推荐直接在 SCENARIO_LIBRARY 中修改 option 名称/描述/profile。
+    - 该函数只负责按名称加载并校验配置，不改变核心算法。
+    """
+    key = scenario_name.strip()
+    if key not in SCENARIO_LIBRARY:
+        available = ", ".join(sorted(SCENARIO_LIBRARY.keys()))
+        raise ValueError(f"Unknown scenario_name='{key}'. Available: {available}")
+    scenario = copy.deepcopy(SCENARIO_LIBRARY[key])
+    return _validate_scenario_config(scenario)
+
+
+def build_default_scenario_config(scenario_name: str = "wellbeing_default") -> Dict[str, object]:
+    """
+    Backward-compatible wrapper.
+    """
+    return build_scenario_config(scenario_name=scenario_name)
+
+
+def get_scenario_matrix(scenario_config: Dict[str, object]) -> Tuple[List[str], List[str], object]:
+    """
+    Extract scenario matrix utilities used by multiple modules.
+
+    Returns:
+    - option_names: list[str]
+    - attribute_names: list[str]
+    - matrix: np.ndarray with shape [num_options, num_attributes]
+    """
+    import numpy as np
+
+    option_names: List[str] = []
+    matrix_rows: List[List[float]] = []
+
+    attribute_names = scenario_config.get("attribute_names", ATTRIBUTE_NAMES)
+    for option in scenario_config.get("options", []):
+        option_names.append(option["name"])
+        profile = option["profile"]
+        matrix_rows.append([float(profile[attr]) for attr in attribute_names])
+
+    matrix = np.asarray(matrix_rows, dtype=float)
+    return option_names, attribute_names, matrix

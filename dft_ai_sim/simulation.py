@@ -1,0 +1,298 @@
+﻿from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+import pandas as pd
+
+from .ai_module import build_ai_provider
+from .config import get_scenario_matrix
+from .dynamics import (
+    build_comparison_matrix,
+    build_feedback_matrix,
+    check_stopping_rule,
+    compute_local_uncertainty,
+    compute_process_noise,
+    compute_valence,
+    update_attention,
+    update_evaluation,
+    update_preference,
+)
+from .io_utils import (
+    build_visualization_tables,
+    log_step_state,
+    save_ablation_summary,
+    save_ai_logs,
+    save_final_results,
+    save_llm_audit_logs,
+    save_trajectory_logs,
+    save_trajectory_logs_long,
+    save_validation_reports,
+)
+from .mapping import (
+    build_initial_attention,
+    build_initial_evaluation,
+    build_initial_preference,
+    build_initial_uncertainty,
+    map_row_to_attribute_profile,
+)
+
+
+def run_single_subject_simulation(
+    row: pd.Series,
+    scenario_config: Dict[str, object],
+    config,
+    output_dir: str | Path,
+    ai_provider,
+) -> Tuple[Dict[str, object], List[Dict[str, object]], List[Dict[str, object]]]:
+    """
+    功能说明:
+    对单个被试执行完整的人-AI协同决策动态仿真。
+
+    输入参数说明:
+    - row: 单被试数据行（预处理后）。
+    - scenario_config: 方案配置。
+    - config: 仿真参数。
+    - output_dir: 输出目录（接口保留，单被试函数本身不直接写盘）。
+    - ai_provider: AI信号提供器（rule/llm）。
+
+    输出说明:
+    - final_result: 单被试最终结果字典。
+    - trajectory_logs: 该被试逐轮轨迹日志。
+    - ai_logs: 该被试逐轮AI日志（含审计字段）。
+
+    核心逻辑说明:
+    - 初始化人类状态 W0/W/M/P/U。
+    - 每轮调用 AI provider 生成信号，再执行 DFT 动态更新。
+    - 逐轮记录关键变量，满足停止条件后返回。
+    """
+    subject_id = int(row.get("subject_id", row.name))
+    option_names, attribute_names, _ = get_scenario_matrix(scenario_config)
+    num_options = len(option_names)
+
+    rng = np.random.default_rng(int(config.random_seed) + subject_id)
+
+    attribute_profile = map_row_to_attribute_profile(row)
+
+    W0_h = build_initial_attention(attribute_profile)
+    W_t_h = W0_h.copy()
+    M_t_h = build_initial_evaluation(attribute_profile, scenario_config)
+    P_t_h = build_initial_preference(attribute_profile, scenario_config)
+    U_t_h = build_initial_uncertainty(attribute_profile, scenario_config)
+
+    C = build_comparison_matrix(num_options)
+
+    trajectory_logs: List[Dict[str, object]] = []
+    ai_logs: List[Dict[str, object]] = []
+
+    m_history: List[np.ndarray] = [M_t_h.copy()]
+    ai_history: List[np.ndarray] = []
+
+    final_reason = "max_rounds_reached"
+    final_round = int(config.max_rounds)
+
+    for round_t in range(1, int(config.max_rounds) + 1):
+        subject_state = {
+            "subject_id": subject_id,
+            "attribute_profile": attribute_profile,
+            "W0_h": W0_h,
+            "W_t_h": W_t_h,
+            "M_t_h": M_t_h,
+            "P_t_h": P_t_h,
+            "U_t_h": U_t_h,
+            "ai_history": ai_history,
+        }
+
+        ai_payload = ai_provider.generate_ai_signals(subject_state, round_t)
+        A_t_ai = np.asarray(ai_payload["A_t_ai"], dtype=float)
+        M_t_ai = np.asarray(ai_payload["M_t_ai"], dtype=float)
+        Q_t_ai = float(ai_payload["Q_t_ai"])
+        Q_t_ai = float(ai_payload["Q_t_ai"])
+
+        W_t1_h = update_attention(W_t_h, W0_h, A_t_ai, Q_t_ai, config)
+        M_t1_h = update_evaluation(M_t_h, M_t_ai, W_t1_h, config)
+        U_t1_h = compute_local_uncertainty(
+            M_t1_h,
+            M_t_ai,
+            Q_t_ai,
+            history={"M_history": m_history},
+            params=config,
+        )
+        S_t_h = build_feedback_matrix(M_t1_h, U_t1_h, config)
+        epsilon_t = compute_process_noise(U_t1_h, config, rng)
+        V_t_h = compute_valence(C, M_t1_h, W_t1_h, epsilon_t)
+        P_t1_h = update_preference(P_t_h, S_t_h, V_t_h)
+
+        decision_flag, reason, winner_idx, max_pref = check_stopping_rule(
+            P_t1_h,
+            threshold=config.decision_threshold,
+            round_t=round_t,
+            max_rounds=config.max_rounds,
+        )
+        winner_option = option_names[winner_idx]
+
+        human_strength = float(np.dot(W_t1_h, W0_h))
+        ai_strength = float(Q_t_ai * np.mean(np.abs(A_t_ai - W0_h)))
+
+        step_state = {
+            "subject_id": subject_id,
+            "round_t": round_t,
+            "attribute_names": attribute_names,
+            "option_names": option_names,
+            "C": C.copy(),
+            "W0_h": W0_h.copy(),
+            "W_t_h": W_t1_h.copy(),
+            "M_t_h": M_t1_h.copy(),
+            "P_t_h": P_t1_h.copy(),
+            "U_t_h": U_t1_h.copy(),
+            "A_t_ai": A_t_ai.copy(),
+            "M_t_ai": M_t_ai.copy(),
+            "Q_t_ai": Q_t_ai,
+            "S_t_h": S_t_h.copy(),
+            "V_t_h": V_t_h.copy(),
+            "epsilon_t": epsilon_t.copy(),
+            "decision_flag": bool(decision_flag),
+            "winner_option": winner_option,
+            "max_preference_current": float(max_pref),
+            "human_dominance_strength": human_strength,
+            "ai_dominance_strength": ai_strength,
+        }
+        log_step_state(trajectory_logs, step_state)
+
+        ai_logs.append(
+            {
+                "subject_id": subject_id,
+                "round_t": round_t,
+                "attribute_names": attribute_names,
+                "option_names": option_names,
+                "A_t_ai": A_t_ai.copy(),
+                "M_t_ai": M_t_ai.copy(),
+                "Q_t_ai": Q_t_ai,
+                "winner_option": winner_option,
+                "provider": ai_payload.get("provider", ""),
+                "model": ai_payload.get("model", ""),
+                "mode": ai_payload.get("mode", ""),
+                "prompt_version": ai_payload.get("prompt_version", ""),
+                "fallback_used": bool(ai_payload.get("fallback_used", False)),
+                "llm_audit": ai_payload.get("_audit", {}),
+            }
+        )
+
+        W_t_h = W_t1_h
+        M_t_h = M_t1_h
+        P_t_h = P_t1_h
+        U_t_h = U_t1_h
+
+        m_history.append(M_t1_h.copy())
+        ai_history.append(M_t_ai.copy())
+
+        if decision_flag:
+            final_reason = reason
+            final_round = round_t
+            break
+
+    final_choice_idx = int(np.argmax(P_t_h))
+    final_result = {
+        "subject_id": subject_id,
+        "final_choice": option_names[final_choice_idx],
+        "decision_round": int(final_round),
+        "decision_reason": final_reason,
+        "max_preference": float(np.max(P_t_h)),
+    }
+    return final_result, trajectory_logs, ai_logs
+
+
+def run_all_subjects(
+    df: pd.DataFrame,
+    scenario_config: Dict[str, object],
+    config,
+    output_dir: str | Path,
+) -> Dict[str, object]:
+    """
+    功能说明:
+    对全部被试执行仿真、汇总结果并完成保存。
+
+    输入参数说明:
+    - df: 预处理后的全体被试 DataFrame。
+    - scenario_config: 方案配置。
+    - config: 仿真参数。
+    - output_dir: 根输出目录。
+
+    输出说明:
+    - dict，包含结果列表与关键输出路径。
+
+    核心逻辑说明:
+    - 逐被试运行 run_single_subject_simulation。
+    - 汇总 final/trajectory/ai 三类日志。
+    - 导出宽表+长表+审计+校验+可视化+ablation summary。
+    """
+    if df.empty:
+        raise ValueError("Input dataframe is empty after preprocessing.")
+
+    output_dir = Path(output_dir)
+    ai_provider = build_ai_provider(config, scenario_config)
+
+    all_final_results: List[Dict[str, object]] = []
+    all_trajectory_logs: List[Dict[str, object]] = []
+    all_ai_logs: List[Dict[str, object]] = []
+
+    for _, row in df.iterrows():
+        try:
+            final_result, trajectory_logs, ai_logs = run_single_subject_simulation(
+                row=row,
+                scenario_config=scenario_config,
+                config=config,
+                output_dir=output_dir,
+                ai_provider=ai_provider,
+            )
+            all_final_results.append(final_result)
+            all_trajectory_logs.extend(trajectory_logs)
+            all_ai_logs.extend(ai_logs)
+        except Exception as exc:
+            subject_id = int(row.get("subject_id", -1))
+            all_final_results.append(
+                {
+                    "subject_id": subject_id,
+                    "final_choice": "ERROR",
+                    "decision_round": 0,
+                    "decision_reason": f"simulation_failed: {exc}",
+                    "max_preference": np.nan,
+                }
+            )
+
+    final_path = save_final_results(all_final_results, output_dir)
+    trajectory_path = save_trajectory_logs(all_trajectory_logs, output_dir)
+    trajectory_long_path = save_trajectory_logs_long(all_trajectory_logs, output_dir)
+    ai_path = save_ai_logs(all_ai_logs, output_dir)
+    llm_audit_path = save_llm_audit_logs(all_ai_logs, output_dir)
+    validation_paths = save_validation_reports(all_trajectory_logs, output_dir)
+    viz_paths = build_visualization_tables(
+        all_final_results,
+        all_trajectory_logs,
+        all_ai_logs,
+        output_dir,
+    )
+    ablation_path = save_ablation_summary(
+        all_final_results,
+        all_trajectory_logs,
+        all_ai_logs,
+        config=config,
+        output_dir=output_dir,
+    )
+
+    return {
+        "final_results": all_final_results,
+        "trajectory_logs": all_trajectory_logs,
+        "ai_logs": all_ai_logs,
+        "paths": {
+            "final_results": final_path,
+            "trajectory_logs": trajectory_path,
+            "trajectory_logs_long": trajectory_long_path,
+            "ai_logs": ai_path,
+            "llm_audit_logs": llm_audit_path,
+            "ablation_summary": ablation_path,
+            **validation_paths,
+            **viz_paths,
+        },
+    }

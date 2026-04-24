@@ -1,0 +1,737 @@
+﻿from __future__ import annotations
+
+import json
+import re
+import time
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+
+from .config import ATTRIBUTE_NAMES, get_scenario_matrix
+
+
+def _normalize_nonnegative(vec: np.ndarray) -> np.ndarray:
+    vec = np.clip(np.asarray(vec, dtype=float), 0.0, None)
+    total = float(vec.sum())
+    if total <= 0:
+        return np.ones_like(vec) / len(vec)
+    return vec / total
+
+
+def _clip01(value: float) -> float:
+    return float(np.clip(float(value), 0.0, 1.0))
+
+
+def _extract_json_block(text: str) -> str:
+    """Extract the first balanced JSON object from model output."""
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("No JSON object start found.")
+
+    depth = 0
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : idx + 1]
+
+    raise ValueError("No balanced JSON object found.")
+
+
+def _safe_json_loads(text: str) -> Dict[str, object]:
+    candidates = [text]
+
+    fenced = re.sub(r"^```(?:json)?", "", text.strip(), flags=re.IGNORECASE).strip()
+    fenced = re.sub(r"```$", "", fenced).strip()
+    if fenced != text:
+        candidates.append(fenced)
+
+    try:
+        candidates.append(_extract_json_block(text))
+    except Exception:
+        pass
+
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+
+    raise ValueError("Failed to parse model output into JSON object.")
+
+
+def _first_float_in_text(text: str) -> float | None:
+    match = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", text)
+    if match:
+        try:
+            return float(match.group(0))
+        except Exception:
+            return None
+    return None
+
+
+def _canonical_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def _format_options_text(scenario_config: Dict[str, object]) -> str:
+    lines: List[str] = []
+    for option in scenario_config.get("options", []):
+        lines.append(f"{option['name']}: {option.get('description', '')}")
+    return "\n".join(lines)
+
+
+def _load_prompt_template(filename: str) -> str:
+    path = Path(__file__).resolve().parent / "prompts" / filename
+    if not path.exists():
+        raise FileNotFoundError(f"Prompt template not found: {path}")
+    return path.read_text(encoding="utf-8")
+
+
+def _fill_prompt(template: str, replacements: Dict[str, str]) -> str:
+    out = template
+    for k, v in replacements.items():
+        out = out.replace("{" + k + "}", v)
+    return out
+
+
+# -----------------------------
+# Rule-based implementations
+# -----------------------------
+
+def _rule_generate_ai_attribute_salience(
+    subject_state: Dict[str, object],
+    scenario_config: Dict[str, object],
+    round_t: int,
+    config,
+) -> np.ndarray:
+    _, _, scenario_matrix = get_scenario_matrix(scenario_config)
+    dispersion = scenario_matrix.std(axis=0)
+    uncertainty_attr = np.asarray(subject_state["U_t_h"], dtype=float).mean(axis=0)
+
+    info_signal = _normalize_nonnegative(0.55 * dispersion + 0.45 * uncertainty_attr)
+    uniform_signal = np.ones_like(info_signal) / len(info_signal)
+
+    explore_weight = float(config.ai_salience_round_decay ** max(round_t - 1, 0))
+    salience = explore_weight * uniform_signal + (1.0 - explore_weight) * info_signal
+    return _normalize_nonnegative(salience)
+
+
+def _rule_generate_ai_option_scores(
+    subject_state: Dict[str, object],
+    scenario_config: Dict[str, object],
+    round_t: int,
+    config,
+) -> np.ndarray:
+    _, _, scenario_matrix = get_scenario_matrix(scenario_config)
+    profile = np.asarray(subject_state["attribute_profile"], dtype=float)
+    w_t_h = np.asarray(subject_state["W_t_h"], dtype=float)
+    p_t_h = np.asarray(subject_state["P_t_h"], dtype=float)
+
+    m_ai = 0.70 * scenario_matrix + 0.30 * profile.reshape(1, -1)
+
+    leading_option = int(np.argmax(p_t_h))
+    reinforce_strength = min(0.15, 0.03 * round_t)
+    m_ai[leading_option] = np.clip(m_ai[leading_option] + reinforce_strength * w_t_h, 0.0, 1.0)
+
+    return np.clip(m_ai, 0.0, 1.0)
+
+
+def _rule_generate_ai_confidence(
+    subject_state: Dict[str, object],
+    scenario_config: Dict[str, object],
+    round_t: int,
+    config,
+) -> float:
+    """
+    论文对齐说明:
+    - 只保留单一 Q_t_ai 变量。
+    - Q_t_ai 的语义是“谨慎审核者视角下，本轮AI输出的可采信程度”。
+    - 不再单独生成 Cred_t_ai，也不构造 Q_eff_t。
+    """
+    a_t_ai = np.asarray(subject_state.get("A_t_ai"), dtype=float)
+    m_t_ai = np.asarray(subject_state.get("M_t_ai"), dtype=float)
+    if a_t_ai.size == 0 or m_t_ai.size == 0:
+        a_t_ai = _rule_generate_ai_attribute_salience(subject_state, scenario_config, round_t, config)
+        m_t_ai = _rule_generate_ai_option_scores(subject_state, scenario_config, round_t, config)
+
+    score = 1.0
+
+    salience_sum_error = abs(float(a_t_ai.sum()) - 1.0)
+    score -= min(0.25, salience_sum_error * 2.0)
+
+    if (m_t_ai < 0.0).any() or (m_t_ai > 1.0).any():
+        score -= 0.35
+
+    utilities = m_t_ai @ a_t_ai
+    if len(utilities) > 1:
+        margin = float(np.sort(utilities)[-1] - np.sort(utilities)[-2])
+    else:
+        margin = float(utilities[0])
+
+    # 区分度过低时，审核者会降低采信分。
+    if margin < 0.05:
+        score -= 0.20
+
+    ai_history = subject_state.get("ai_history", [])
+    if ai_history:
+        prev = np.asarray(ai_history[-1], dtype=float)
+        jump = float(np.mean(np.abs(m_t_ai - prev)))
+        if jump > 0.25:
+            score -= 0.20
+
+    avg_human_uncertainty = float(np.asarray(subject_state["U_t_h"], dtype=float).mean())
+    score *= (1.0 - 0.15 * avg_human_uncertainty)
+
+    score = max(0.0, min(1.0, score))
+    return float(score)
+
+
+# -----------------------------
+# Provider abstraction
+# -----------------------------
+
+
+class BaseAIProvider(ABC):
+    def __init__(self, config, scenario_config: Dict[str, object]) -> None:
+        self.config = config
+        self.scenario_config = scenario_config
+        self.option_names, self.attribute_names, _ = get_scenario_matrix(scenario_config)
+
+    @property
+    @abstractmethod
+    def provider_name(self) -> str:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def model_name(self) -> str:
+        raise NotImplementedError
+
+    @property
+    def mode_name(self) -> str:
+        return "rule"
+
+    @abstractmethod
+    def _generate_attribute_salience(
+        self, subject_state: Dict[str, object], round_t: int
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _generate_option_scores(
+        self, subject_state: Dict[str, object], round_t: int
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def _generate_confidence(
+        self,
+        subject_state: Dict[str, object],
+        round_t: int,
+        a_t_ai: np.ndarray,
+        m_t_ai: np.ndarray,
+    ) -> Tuple[float, Dict[str, object]]:
+        raise NotImplementedError
+
+    def generate_ai_signals(self, subject_state: Dict[str, object], round_t: int) -> Dict[str, object]:
+        a_t_ai, audit_sal = self._generate_attribute_salience(subject_state, round_t)
+        m_t_ai, audit_scores = self._generate_option_scores(subject_state, round_t)
+        q_t_ai, audit_conf = self._generate_confidence(subject_state, round_t, a_t_ai, m_t_ai)
+        return {
+            "A_t_ai": np.asarray(a_t_ai, dtype=float),
+            "M_t_ai": np.asarray(m_t_ai, dtype=float),
+            "Q_t_ai": float(q_t_ai),
+            "provider": self.provider_name,
+            "model": self.model_name,
+            "mode": self.mode_name,
+            "prompt_version": getattr(self.config, "prompt_version", "v1"),
+            "fallback_used": False,
+            "_audit": {
+                "attribute_salience": audit_sal,
+                "option_scores": audit_scores,
+                "confidence": audit_conf,
+            },
+        }
+
+
+class RuleBasedProvider(BaseAIProvider):
+    @property
+    def provider_name(self) -> str:
+        return "rule_based"
+
+    @property
+    def model_name(self) -> str:
+        return "rule_engine"
+
+    def _generate_attribute_salience(
+        self, subject_state: Dict[str, object], round_t: int
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        value = _rule_generate_ai_attribute_salience(subject_state, self.scenario_config, round_t, self.config)
+        return value, {"source": "rule"}
+
+    def _generate_option_scores(
+        self, subject_state: Dict[str, object], round_t: int
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        value = _rule_generate_ai_option_scores(subject_state, self.scenario_config, round_t, self.config)
+        return value, {"source": "rule"}
+
+    def _generate_confidence(
+        self,
+        subject_state: Dict[str, object],
+        round_t: int,
+        a_t_ai: np.ndarray,
+        m_t_ai: np.ndarray,
+    ) -> Tuple[float, Dict[str, object]]:
+        temp_state = dict(subject_state)
+        temp_state["A_t_ai"] = a_t_ai
+        temp_state["M_t_ai"] = m_t_ai
+        value = _rule_generate_ai_confidence(temp_state, self.scenario_config, round_t, self.config)
+        return value, {"source": "rule"}
+
+
+class LLMProviderBase(BaseAIProvider, ABC):
+    @property
+    def mode_name(self) -> str:
+        return "llm"
+
+    def _render_prompt(self, filename: str, replacements: Dict[str, str]) -> str:
+        template = _load_prompt_template(filename)
+        return _fill_prompt(template, replacements)
+
+    @abstractmethod
+    def _send_prompt(self, prompt_text: str) -> Dict[str, object]:
+        """Return dict with keys: text, token_usage(optional)."""
+        raise NotImplementedError
+
+    def _call_llm_with_retry(self, prompt_text: str) -> Dict[str, object]:
+        max_retries = int(max(0, self.config.llm_max_retries))
+        backoff = float(max(0.0, self.config.llm_retry_backoff_sec))
+
+        last_exc: Exception | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                payload = self._send_prompt(prompt_text)
+                payload["attempt"] = attempt + 1
+                return payload
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= max_retries:
+                    break
+                if backoff > 0:
+                    time.sleep(backoff * (attempt + 1))
+
+        raise RuntimeError(f"LLM call failed after retries: {last_exc}")
+
+    def _parse_salience(self, raw_text: str) -> np.ndarray:
+        data = _safe_json_loads(raw_text)
+        values = []
+        for attr in self.attribute_names:
+            values.append(float(data.get(attr, 0.0)))
+        return _normalize_nonnegative(np.asarray(values, dtype=float))
+
+    def _parse_option_scores(self, raw_text: str) -> np.ndarray:
+        data = _safe_json_loads(raw_text)
+        if not isinstance(data, dict):
+            raise ValueError("Option scores output must be JSON object.")
+
+        option_lookup = {_canonical_name(name): name for name in self.option_names}
+        attr_lookup = {_canonical_name(name): name for name in self.attribute_names}
+
+        matrix = np.full((len(self.option_names), len(self.attribute_names)), 0.5, dtype=float)
+
+        for raw_option, attr_obj in data.items():
+            canon_opt = _canonical_name(raw_option)
+            if canon_opt not in option_lookup:
+                continue
+            option_name = option_lookup[canon_opt]
+            i = self.option_names.index(option_name)
+
+            if not isinstance(attr_obj, dict):
+                continue
+
+            for raw_attr, score in attr_obj.items():
+                canon_attr = _canonical_name(raw_attr)
+                if canon_attr not in attr_lookup:
+                    continue
+                attr_name = attr_lookup[canon_attr]
+                k = self.attribute_names.index(attr_name)
+                matrix[i, k] = _clip01(float(score))
+
+        return np.clip(matrix, 0.0, 1.0)
+
+    def _parse_scalar(self, raw_text: str, preferred_key: str) -> float:
+        try:
+            data = _safe_json_loads(raw_text)
+            if preferred_key in data:
+                return _clip01(float(data[preferred_key]))
+        except Exception:
+            pass
+
+        val = _first_float_in_text(raw_text)
+        if val is None:
+            raise ValueError(f"No numeric value found for {preferred_key}.")
+        return _clip01(val)
+
+    def _generate_attribute_salience(
+        self, subject_state: Dict[str, object], round_t: int
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        profile = np.asarray(subject_state["attribute_profile"], dtype=float)
+        profile_json = json.dumps(
+            {self.attribute_names[i]: float(profile[i]) for i in range(len(self.attribute_names))},
+            ensure_ascii=False,
+        )
+        prompt = self._render_prompt(
+            "attribute_salience_prompt.md",
+            {
+                "subject_profile": profile_json,
+                "options_text": _format_options_text(self.scenario_config),
+            },
+        )
+
+        resp = self._call_llm_with_retry(prompt)
+        raw_text = str(resp.get("text", ""))
+        value = self._parse_salience(raw_text)
+        return value, {
+            "prompt_file": "attribute_salience_prompt.md",
+            "prompt_text": prompt,
+            "raw_text": raw_text,
+            "attempt": resp.get("attempt", 1),
+            "token_usage": resp.get("token_usage", {}),
+        }
+
+    def _generate_option_scores(
+        self, subject_state: Dict[str, object], round_t: int
+    ) -> Tuple[np.ndarray, Dict[str, object]]:
+        prompt = self._render_prompt(
+            "option_scores_prompt.md",
+            {
+                "options_text": _format_options_text(self.scenario_config),
+            },
+        )
+        resp = self._call_llm_with_retry(prompt)
+        raw_text = str(resp.get("text", ""))
+        value = self._parse_option_scores(raw_text)
+        return value, {
+            "prompt_file": "option_scores_prompt.md",
+            "prompt_text": prompt,
+            "raw_text": raw_text,
+            "attempt": resp.get("attempt", 1),
+            "token_usage": resp.get("token_usage", {}),
+        }
+
+    def _generate_confidence(
+        self,
+        subject_state: Dict[str, object],
+        round_t: int,
+        a_t_ai: np.ndarray,
+        m_t_ai: np.ndarray,
+    ) -> Tuple[float, Dict[str, object]]:
+        prompt = self._render_prompt(
+            "confidence_prompt.md",
+            {
+                "A_t_ai": json.dumps(a_t_ai.tolist(), ensure_ascii=False),
+                "M_t_ai": json.dumps(m_t_ai.tolist(), ensure_ascii=False),
+            },
+        )
+        resp = self._call_llm_with_retry(prompt)
+        raw_text = str(resp.get("text", ""))
+        value = self._parse_scalar(raw_text, "confidence")
+        return value, {
+            "prompt_file": "confidence_prompt.md",
+            "prompt_text": prompt,
+            "raw_text": raw_text,
+            "attempt": resp.get("attempt", 1),
+            "token_usage": resp.get("token_usage", {}),
+        }
+
+
+class DeepSeekProvider(LLMProviderBase):
+    def __init__(self, config, scenario_config: Dict[str, object]) -> None:
+        super().__init__(config, scenario_config)
+        if not config.deepseek_api_key:
+            raise ValueError("DEEPSEEK_API_KEY is required for deepseek provider.")
+
+        try:
+            from openai import OpenAI
+        except Exception as exc:
+            raise ImportError("openai package is required for DeepSeek provider.") from exc
+
+        self._client = OpenAI(api_key=config.deepseek_api_key, base_url=config.deepseek_base_url)
+
+    @property
+    def provider_name(self) -> str:
+        return "deepseek"
+
+    @property
+    def model_name(self) -> str:
+        return self.config.deepseek_model
+
+    def _send_prompt(self, prompt_text: str) -> Dict[str, object]:
+        resp = self._client.chat.completions.create(
+            model=self.config.deepseek_model,
+            messages=[
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": prompt_text},
+            ],
+            stream=False,
+            temperature=float(self.config.llm_temperature),
+            timeout=float(self.config.llm_timeout_sec),
+        )
+        text = (resp.choices[0].message.content or "").strip()
+
+        token_usage = {}
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            token_usage = {
+                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                "completion_tokens": getattr(usage, "completion_tokens", None),
+                "total_tokens": getattr(usage, "total_tokens", None),
+            }
+
+        return {"text": text, "token_usage": token_usage}
+
+
+class MiniMaxOpenAIProvider(LLMProviderBase):
+    def __init__(self, config, scenario_config: Dict[str, object]) -> None:
+        super().__init__(config, scenario_config)
+
+        if not config.minimax_openai_api_key:
+            raise ValueError("MINIMAX_OPENAI_API_KEY is required for minimax_openai provider.")
+
+        try:
+            from openai import OpenAI
+        except Exception as exc:
+            raise ImportError("openai package is required for MiniMax OpenAI provider.") from exc
+
+        client_kwargs = {"api_key": config.minimax_openai_api_key}
+        if config.minimax_openai_base_url:
+            client_kwargs["base_url"] = config.minimax_openai_base_url
+        self._client = OpenAI(**client_kwargs)
+
+    @property
+    def provider_name(self) -> str:
+        return "minimax_openai"
+
+    @property
+    def model_name(self) -> str:
+        return self.config.minimax_openai_model
+
+    def _send_prompt(self, prompt_text: str) -> Dict[str, object]:
+        extra_body = {"reasoning_split": bool(self.config.minimax_reasoning_split)}
+        resp = self._client.chat.completions.create(
+            model=self.config.minimax_openai_model,
+            messages=[
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": prompt_text},
+            ],
+            extra_body=extra_body,
+            temperature=float(self.config.llm_temperature),
+            timeout=float(self.config.llm_timeout_sec),
+        )
+        msg = resp.choices[0].message
+        text = (msg.content or "").strip()
+
+        reasoning_text = ""
+        details = getattr(msg, "reasoning_details", None)
+        if isinstance(details, list) and details:
+            first = details[0]
+            if isinstance(first, dict):
+                reasoning_text = str(first.get("text", ""))
+
+        token_usage = {}
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            token_usage = {
+                "prompt_tokens": getattr(usage, "prompt_tokens", None),
+                "completion_tokens": getattr(usage, "completion_tokens", None),
+                "total_tokens": getattr(usage, "total_tokens", None),
+            }
+
+        return {"text": text, "reasoning_text": reasoning_text, "token_usage": token_usage}
+
+
+class MiniMaxAnthropicProvider(LLMProviderBase):
+    def __init__(self, config, scenario_config: Dict[str, object]) -> None:
+        super().__init__(config, scenario_config)
+
+        if not config.minimax_anthropic_api_key:
+            raise ValueError("MINIMAX_ANTHROPIC_API_KEY is required for minimax_anthropic provider.")
+
+        try:
+            import anthropic
+        except Exception as exc:
+            raise ImportError("anthropic package is required for MiniMax Anthropic provider.") from exc
+
+        client_kwargs = {"api_key": config.minimax_anthropic_api_key}
+        if config.minimax_anthropic_base_url:
+            client_kwargs["base_url"] = config.minimax_anthropic_base_url
+        self._client = anthropic.Anthropic(**client_kwargs)
+
+    @property
+    def provider_name(self) -> str:
+        return "minimax_anthropic"
+
+    @property
+    def model_name(self) -> str:
+        return self.config.minimax_anthropic_model
+
+    def _send_prompt(self, prompt_text: str) -> Dict[str, object]:
+        message = self._client.messages.create(
+            model=self.config.minimax_anthropic_model,
+            max_tokens=int(self.config.minimax_anthropic_max_tokens),
+            system="You are a helpful assistant.",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": prompt_text}],
+                }
+            ],
+            temperature=float(self.config.llm_temperature),
+        )
+
+        text_parts: List[str] = []
+        thinking_parts: List[str] = []
+        for block in getattr(message, "content", []):
+            btype = getattr(block, "type", "")
+            if btype == "text":
+                text_parts.append(str(getattr(block, "text", "")))
+            elif btype == "thinking":
+                thinking_parts.append(str(getattr(block, "thinking", "")))
+
+        token_usage = {}
+        usage = getattr(message, "usage", None)
+        if usage is not None:
+            token_usage = {
+                "input_tokens": getattr(usage, "input_tokens", None),
+                "output_tokens": getattr(usage, "output_tokens", None),
+            }
+
+        return {
+            "text": "\n".join(text_parts).strip(),
+            "reasoning_text": "\n".join(thinking_parts).strip(),
+            "token_usage": token_usage,
+        }
+
+
+class FallbackProvider(BaseAIProvider):
+    def __init__(self, primary: BaseAIProvider, fallback: BaseAIProvider, config, scenario_config: Dict[str, object]) -> None:
+        super().__init__(config, scenario_config)
+        self.primary = primary
+        self.fallback = fallback
+
+    @property
+    def provider_name(self) -> str:
+        return self.primary.provider_name
+
+    @property
+    def model_name(self) -> str:
+        return self.primary.model_name
+
+    @property
+    def mode_name(self) -> str:
+        return self.primary.mode_name
+
+    def _generate_attribute_salience(self, subject_state: Dict[str, object], round_t: int):
+        raise NotImplementedError
+
+    def _generate_option_scores(self, subject_state: Dict[str, object], round_t: int):
+        raise NotImplementedError
+
+    def _generate_confidence(self, subject_state: Dict[str, object], round_t: int, a_t_ai: np.ndarray, m_t_ai: np.ndarray):
+        raise NotImplementedError
+
+    def generate_ai_signals(self, subject_state: Dict[str, object], round_t: int) -> Dict[str, object]:
+        try:
+            return self.primary.generate_ai_signals(subject_state, round_t)
+        except Exception as exc:
+            payload = self.fallback.generate_ai_signals(subject_state, round_t)
+            payload["fallback_used"] = True
+            payload["provider"] = f"{self.primary.provider_name}->rule_based"
+            payload["model"] = f"{self.primary.model_name}->rule_engine"
+            payload.setdefault("_audit", {})["fallback_reason"] = str(exc)
+            return payload
+
+
+def build_ai_provider(config, scenario_config: Dict[str, object]) -> BaseAIProvider:
+    """
+    Build provider according to config.ai_mode and config.llm_provider.
+    """
+    ai_mode = str(getattr(config, "ai_mode", "rule")).strip().lower()
+    if ai_mode != "llm":
+        return RuleBasedProvider(config, scenario_config)
+
+    provider_name = str(getattr(config, "llm_provider", "deepseek")).strip().lower()
+    try:
+        if provider_name == "deepseek":
+            primary = DeepSeekProvider(config, scenario_config)
+        elif provider_name == "minimax_openai":
+            primary = MiniMaxOpenAIProvider(config, scenario_config)
+        elif provider_name == "minimax_anthropic":
+            primary = MiniMaxAnthropicProvider(config, scenario_config)
+        else:
+            raise ValueError(f"Unsupported llm provider: {provider_name}")
+    except Exception:
+        if bool(getattr(config, "llm_fallback_to_rule", True)):
+            return RuleBasedProvider(config, scenario_config)
+        raise
+
+    if bool(getattr(config, "llm_fallback_to_rule", True)):
+        fallback = RuleBasedProvider(config, scenario_config)
+        return FallbackProvider(primary=primary, fallback=fallback, config=config, scenario_config=scenario_config)
+
+    return primary
+
+
+# ----------------------------------------
+# Backward-compatible function interfaces
+# ----------------------------------------
+
+def generate_ai_attribute_salience(
+    subject_state: Dict[str, object],
+    scenario_config: Dict[str, object],
+    round_t: int,
+    config,
+) -> np.ndarray:
+    provider = build_ai_provider(config, scenario_config)
+    result = provider.generate_ai_signals(subject_state, round_t)
+    return np.asarray(result["A_t_ai"], dtype=float)
+
+
+def generate_ai_option_scores(
+    subject_state: Dict[str, object],
+    scenario_config: Dict[str, object],
+    round_t: int,
+    config,
+) -> np.ndarray:
+    provider = build_ai_provider(config, scenario_config)
+    result = provider.generate_ai_signals(subject_state, round_t)
+    return np.asarray(result["M_t_ai"], dtype=float)
+
+
+def generate_ai_confidence(
+    subject_state: Dict[str, object],
+    scenario_config: Dict[str, object],
+    round_t: int,
+    config,
+) -> float:
+    provider = build_ai_provider(config, scenario_config)
+    result = provider.generate_ai_signals(subject_state, round_t)
+    return float(result["Q_t_ai"])
+
+
+def generate_ai_signals(
+    subject_state: Dict[str, object],
+    scenario_config: Dict[str, object],
+    round_t: int,
+    config,
+) -> Dict[str, object]:
+    provider = build_ai_provider(config, scenario_config)
+    return provider.generate_ai_signals(subject_state, round_t)

@@ -1,0 +1,16 @@
+﻿# Local environment files
+.env
+.env.*
+!.env.sample
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Outputs and caches
+outputs/
+outputs_test/
+outputs_test2/
+outputs_refactor_test/
+.uv_cache/
