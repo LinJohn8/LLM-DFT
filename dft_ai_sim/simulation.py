@@ -1,5 +1,8 @@
 ﻿from __future__ import annotations
 
+import time
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -37,6 +40,27 @@ from .mapping import (
     build_initial_uncertainty,
     map_row_to_attribute_profile,
 )
+
+
+def _build_subject_progress_line(done: int, total: int, started_at: float) -> str:
+    """
+    构造样本级进度条字符串。
+    """
+    if total <= 0:
+        return "Progress: 0/0"
+
+    ratio = min(1.0, max(0.0, float(done) / float(total)))
+    bar_len = 30
+    fill_len = int(round(bar_len * ratio))
+    bar = "#" * fill_len + "-" * (bar_len - fill_len)
+
+    elapsed = max(1e-9, time.time() - started_at)
+    speed = done / elapsed
+    remain = max(0.0, (total - done) / max(1e-9, speed))
+    return (
+        f"[{bar}] {done}/{total} ({ratio * 100:5.1f}%)"
+        f" | {speed:.2f} subj/s | ETA {remain:6.1f}s"
+    )
 
 
 def run_single_subject_simulation(
@@ -107,7 +131,6 @@ def run_single_subject_simulation(
         ai_payload = ai_provider.generate_ai_signals(subject_state, round_t)
         A_t_ai = np.asarray(ai_payload["A_t_ai"], dtype=float)
         M_t_ai = np.asarray(ai_payload["M_t_ai"], dtype=float)
-        Q_t_ai = float(ai_payload["Q_t_ai"])
         Q_t_ai = float(ai_payload["Q_t_ai"])
 
         W_t1_h = update_attention(W_t_h, W0_h, A_t_ai, Q_t_ai, config)
@@ -231,35 +254,189 @@ def run_all_subjects(
         raise ValueError("Input dataframe is empty after preprocessing.")
 
     output_dir = Path(output_dir)
-    ai_provider = build_ai_provider(config, scenario_config)
+    stop_file_raw = str(getattr(config, "stop_signal_file", "")).strip()
+    stop_file_path = Path(stop_file_raw) if stop_file_raw else None
+    if stop_file_path is not None and not stop_file_path.is_absolute():
+        stop_file_path = Path.cwd() / stop_file_path
+
+    def _is_stop_requested() -> bool:
+        return bool(stop_file_path is not None and stop_file_path.exists())
 
     all_final_results: List[Dict[str, object]] = []
     all_trajectory_logs: List[Dict[str, object]] = []
     all_ai_logs: List[Dict[str, object]] = []
 
-    for _, row in df.iterrows():
+    rows: List[pd.Series] = [row.copy() for _, row in df.iterrows()]
+    total_subjects = len(rows)
+    num_workers = max(1, int(getattr(config, "num_workers", 2)))
+    started_at = time.time()
+    done_count = 0
+    submitted_count = 0
+    interrupted = False
+    interrupt_reason = ""
+    thread_local = threading.local()
+
+    def _run_one(row: pd.Series) -> Tuple[Dict[str, object], List[Dict[str, object]], List[Dict[str, object]]]:
+        # 每个线程独立持有 provider；不在线程内再开并行。
+        provider = getattr(thread_local, "provider", None)
+        if provider is None:
+            provider = build_ai_provider(config, scenario_config)
+            thread_local.provider = provider
+        return run_single_subject_simulation(
+            row=row,
+            scenario_config=scenario_config,
+            config=config,
+            output_dir=output_dir,
+            ai_provider=provider,
+        )
+
+    print(f"Running simulation with num_workers={num_workers}, total_subjects={total_subjects}")
+    if stop_file_path is not None:
+        print(
+            f"Graceful stop enabled: create file '{stop_file_path}' to stop submitting new subjects and save partial results."
+        )
+    print("Press Ctrl+C for graceful stop and partial save.")
+
+    if num_workers == 1:
+        provider = build_ai_provider(config, scenario_config)
+        for row in rows:
+            if _is_stop_requested():
+                interrupted = True
+                interrupt_reason = f"stop_file_detected:{stop_file_path}"
+                break
+
+            current_sid = int(row.get("subject_id", -1))
+            print(
+                "\r"
+                + _build_subject_progress_line(done_count, total_subjects, started_at)
+                + f" | current_subject_id={current_sid} | status=running",
+                end="",
+                flush=True,
+            )
+            try:
+                try:
+                    final_result, trajectory_logs, ai_logs = run_single_subject_simulation(
+                        row=row,
+                        scenario_config=scenario_config,
+                        config=config,
+                        output_dir=output_dir,
+                        ai_provider=provider,
+                    )
+                    all_final_results.append(final_result)
+                    all_trajectory_logs.extend(trajectory_logs)
+                    all_ai_logs.extend(ai_logs)
+                except Exception as exc:
+                    subject_id = int(row.get("subject_id", -1))
+                    all_final_results.append(
+                        {
+                            "subject_id": subject_id,
+                            "final_choice": "ERROR",
+                            "decision_round": 0,
+                            "decision_reason": f"simulation_failed: {exc}",
+                            "max_preference": np.nan,
+                        }
+                    )
+            except KeyboardInterrupt:
+                interrupted = True
+                interrupt_reason = "keyboard_interrupt"
+                break
+
+            done_count += 1
+            print("\r" + _build_subject_progress_line(done_count, total_subjects, started_at), end="", flush=True)
+        print()
+    else:
+        future_to_row: Dict[object, pd.Series] = {}
+        pending: set = set()
+        next_idx = 0
+        executor = ThreadPoolExecutor(max_workers=num_workers)
         try:
-            final_result, trajectory_logs, ai_logs = run_single_subject_simulation(
-                row=row,
-                scenario_config=scenario_config,
-                config=config,
-                output_dir=output_dir,
-                ai_provider=ai_provider,
-            )
-            all_final_results.append(final_result)
-            all_trajectory_logs.extend(trajectory_logs)
-            all_ai_logs.extend(ai_logs)
-        except Exception as exc:
-            subject_id = int(row.get("subject_id", -1))
-            all_final_results.append(
-                {
-                    "subject_id": subject_id,
-                    "final_choice": "ERROR",
-                    "decision_round": 0,
-                    "decision_reason": f"simulation_failed: {exc}",
-                    "max_preference": np.nan,
-                }
-            )
+            while next_idx < total_subjects and len(pending) < num_workers:
+                row = rows[next_idx]
+                future = executor.submit(_run_one, row)
+                future_to_row[future] = row
+                pending.add(future)
+                next_idx += 1
+                submitted_count += 1
+
+            while pending:
+                if _is_stop_requested():
+                    interrupted = True
+                    interrupt_reason = f"stop_file_detected:{stop_file_path}"
+
+                done_set, still_pending = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+                pending = set(still_pending)
+
+                for future in done_set:
+                    row = future_to_row[future]
+                    try:
+                        final_result, trajectory_logs, ai_logs = future.result()
+                        all_final_results.append(final_result)
+                        all_trajectory_logs.extend(trajectory_logs)
+                        all_ai_logs.extend(ai_logs)
+                    except Exception as exc:
+                        subject_id = int(row.get("subject_id", -1))
+                        all_final_results.append(
+                            {
+                                "subject_id": subject_id,
+                                "final_choice": "ERROR",
+                                "decision_round": 0,
+                                "decision_reason": f"simulation_failed: {exc}",
+                                "max_preference": np.nan,
+                            }
+                        )
+                    done_count += 1
+
+                if not interrupted:
+                    while next_idx < total_subjects and len(pending) < num_workers:
+                        row = rows[next_idx]
+                        future = executor.submit(_run_one, row)
+                        future_to_row[future] = row
+                        pending.add(future)
+                        next_idx += 1
+                        submitted_count += 1
+
+                running_ids: List[int] = []
+                for future in pending:
+                    if future.running():
+                        row = future_to_row[future]
+                        running_ids.append(int(row.get("subject_id", -1)))
+
+                not_submitted = total_subjects - submitted_count
+                extra = f" | running={len(running_ids)} queued={not_submitted}"
+                if running_ids:
+                    head = ",".join(str(x) for x in sorted(running_ids)[: min(3, len(running_ids))])
+                    tail = "..." if len(running_ids) > 3 else ""
+                    extra += f" | active_ids={head}{tail}"
+                if interrupted:
+                    extra += " | stopping=on"
+
+                print(
+                    "\r" + _build_subject_progress_line(done_count, total_subjects, started_at) + extra,
+                    end="",
+                    flush=True,
+                )
+
+                if interrupted and not pending:
+                    break
+        except KeyboardInterrupt:
+            interrupted = True
+            interrupt_reason = "keyboard_interrupt"
+            print("\nKeyboardInterrupt detected, stopping new submissions and finalizing completed tasks...")
+            for future in list(pending):
+                future.cancel()
+            for future in list(pending):
+                if future.cancelled():
+                    pending.remove(future)
+        finally:
+            # 优雅停止：若中断则不再等待剩余任务；否则正常等待收尾。
+            executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
+        print()
+
+    if interrupted:
+        print(
+            f"Simulation interrupted ({interrupt_reason}). Saving partial outputs: "
+            f"completed_subjects={done_count}/{total_subjects}"
+        )
 
     final_path = save_final_results(all_final_results, output_dir)
     trajectory_path = save_trajectory_logs(all_trajectory_logs, output_dir)
@@ -285,6 +462,8 @@ def run_all_subjects(
         "final_results": all_final_results,
         "trajectory_logs": all_trajectory_logs,
         "ai_logs": all_ai_logs,
+        "interrupted": bool(interrupted),
+        "interrupt_reason": interrupt_reason,
         "paths": {
             "final_results": final_path,
             "trajectory_logs": trajectory_path,

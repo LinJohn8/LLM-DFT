@@ -2,6 +2,7 @@
 
 import json
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -10,6 +11,45 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 from .config import ATTRIBUTE_NAMES, get_scenario_matrix
+
+
+_LLM_SEMAPHORE_LOCK = threading.Lock()
+_LLM_SEMAPHORE_POOL: Dict[str, Tuple[int, threading.BoundedSemaphore]] = {}
+
+
+def _is_waitable_llm_exception(exc: Exception) -> bool:
+    """
+    判断是否为“应等待后重试”的错误：
+    - 限流/并发超限/429
+    - 临时网络波动/超时/服务忙
+    """
+    text = str(exc).lower()
+    keywords = [
+        "429",
+        "rate limit",
+        "too many requests",
+        "concurrency",
+        "try again later",
+        "temporarily unavailable",
+        "service unavailable",
+        "timeout",
+        "timed out",
+        "connection reset",
+        "overloaded",
+        "quota exceeded",
+    ]
+    return any(k in text for k in keywords)
+
+
+def _get_provider_semaphore(provider_key: str, limit: int) -> threading.BoundedSemaphore:
+    key = f"{provider_key}:{int(limit)}"
+    with _LLM_SEMAPHORE_LOCK:
+        item = _LLM_SEMAPHORE_POOL.get(key)
+        if item is not None:
+            return item[1]
+        sem = threading.BoundedSemaphore(int(limit))
+        _LLM_SEMAPHORE_POOL[key] = (int(limit), sem)
+        return sem
 
 
 def _normalize_nonnegative(vec: np.ndarray) -> np.ndarray:
@@ -314,9 +354,14 @@ class LLMProviderBase(BaseAIProvider, ABC):
     def _call_llm_with_retry(self, prompt_text: str) -> Dict[str, object]:
         max_retries = int(max(0, self.config.llm_max_retries))
         backoff = float(max(0.0, self.config.llm_retry_backoff_sec))
+        wait_floor = float(max(0.0, getattr(self.config, "llm_rate_limit_wait_sec", 0.0)))
+        concurrency_limit = int(max(1, getattr(self.config, "llm_max_concurrency", 5)))
+        semaphore = _get_provider_semaphore(self.provider_name, concurrency_limit)
 
         last_exc: Exception | None = None
         for attempt in range(max_retries + 1):
+            # provider 级并发令牌，超出上限的请求在此等待。
+            semaphore.acquire()
             try:
                 payload = self._send_prompt(prompt_text)
                 payload["attempt"] = attempt + 1
@@ -325,8 +370,13 @@ class LLMProviderBase(BaseAIProvider, ABC):
                 last_exc = exc
                 if attempt >= max_retries:
                     break
-                if backoff > 0:
-                    time.sleep(backoff * (attempt + 1))
+                sleep_sec = backoff * (attempt + 1) if backoff > 0 else 0.0
+                if _is_waitable_llm_exception(exc):
+                    sleep_sec = max(sleep_sec, wait_floor)
+                if sleep_sec > 0:
+                    time.sleep(sleep_sec)
+            finally:
+                semaphore.release()
 
         raise RuntimeError(f"LLM call failed after retries: {last_exc}")
 
@@ -398,7 +448,10 @@ class LLMProviderBase(BaseAIProvider, ABC):
 
         resp = self._call_llm_with_retry(prompt)
         raw_text = str(resp.get("text", ""))
-        value = self._parse_salience(raw_text)
+        try:
+            value = self._parse_salience(raw_text)
+        except Exception as exc:
+            raise ValueError(f"LLM salience parse error: {exc}. raw={raw_text[:400]}") from exc
         return value, {
             "prompt_file": "attribute_salience_prompt.md",
             "prompt_text": prompt,
@@ -418,7 +471,10 @@ class LLMProviderBase(BaseAIProvider, ABC):
         )
         resp = self._call_llm_with_retry(prompt)
         raw_text = str(resp.get("text", ""))
-        value = self._parse_option_scores(raw_text)
+        try:
+            value = self._parse_option_scores(raw_text)
+        except Exception as exc:
+            raise ValueError(f"LLM option score parse error: {exc}. raw={raw_text[:400]}") from exc
         return value, {
             "prompt_file": "option_scores_prompt.md",
             "prompt_text": prompt,
@@ -443,7 +499,10 @@ class LLMProviderBase(BaseAIProvider, ABC):
         )
         resp = self._call_llm_with_retry(prompt)
         raw_text = str(resp.get("text", ""))
-        value = self._parse_scalar(raw_text, "confidence")
+        try:
+            value = self._parse_scalar(raw_text, "confidence")
+        except Exception as exc:
+            raise ValueError(f"LLM confidence parse error: {exc}. raw={raw_text[:400]}") from exc
         return value, {
             "prompt_file": "confidence_prompt.md",
             "prompt_text": prompt,

@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 from typing import List, Tuple
 
@@ -19,25 +20,22 @@ def _discover_run_folders(output_root: Path) -> List[Path]:
     - 返回按编号升序排列的 run 目录列表。
 
     核心逻辑说明:
-    - 仅识别命名为 outputN 的目录。
+    - 识别命名为 outputN 或 outputN_suffix 的目录。
     - 要求目录下存在 visualization_data 才视为可用。
     """
     if not output_root.exists():
         return []
 
-    prefix = "output"
     parsed: List[Tuple[int, Path]] = []
     for child in output_root.iterdir():
         if not child.is_dir():
             continue
-        if not child.name.startswith(prefix):
-            continue
-        suffix = child.name[len(prefix) :]
-        if not suffix.isdigit():
+        match = re.match(r"^output(\d+)(?:_.*)?$", child.name)
+        if not match:
             continue
         if not (child / "visualization_data").exists():
             continue
-        parsed.append((int(suffix), child))
+        parsed.append((int(match.group(1)), child))
 
     parsed.sort(key=lambda x: x[0])
     return [item[1] for item in parsed]
@@ -100,6 +98,11 @@ def _resolve_selected_run(output_root: Path, run_folder_arg: str | None) -> Path
             candidate2 = output_root / run_folder_arg
             if candidate2.exists():
                 candidate = candidate2
+            else:
+                # 兼容 outputN -> outputN_suffix 的情况。
+                alt = sorted(output_root.glob(f"{run_folder_arg}_*"))
+                if len(alt) == 1 and alt[0].is_dir():
+                    candidate = alt[0]
 
         if not candidate.exists():
             raise FileNotFoundError(f"Run folder not found: {run_folder_arg}")

@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -156,11 +157,33 @@ def _try_load_decision_threshold(run_dir: Path, default_value: float = 0.85) -> 
 
 
 def _extract_output_index(path: Path) -> int:
-    name = path.name
-    if not name.startswith("output"):
+    match = re.match(r"^output(\d+)(?:_.*)?$", path.name)
+    if not match:
         return -1
-    suffix = name[len("output") :]
-    return int(suffix) if suffix.isdigit() else -1
+    return int(match.group(1))
+
+
+def _try_load_run_profile_text(run_dir: Path) -> str:
+    path = run_dir / "run_profile.txt"
+    if not path.exists():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8-sig").strip()
+    except Exception:
+        return ""
+
+
+def _format_run_profile_preview(raw_text: str, max_lines: int = 10, max_chars: int = 700) -> str:
+    if not raw_text:
+        return "Run Profile: N/A"
+    lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    sliced = lines[:max_lines]
+    out = "\n".join(sliced)
+    if len(lines) > max_lines:
+        out += "\n..."
+    if len(out) > max_chars:
+        out = out[:max_chars] + "..."
+    return out
 
 
 def _try_build_rule_llm_comparison(output_root: Path) -> Optional[pd.DataFrame]:
@@ -480,6 +503,8 @@ def run_visualization_workflow(output_dir: str | Path | None = None, subject_id:
     tables = _load_viz_tables(viz_dir)
     final_results_df = _try_load_final_results(run_dir)
     decision_threshold = _try_load_decision_threshold(run_dir, default_value=0.85)
+    run_profile_text = _try_load_run_profile_text(run_dir)
+    run_profile_preview = _format_run_profile_preview(run_profile_text)
 
     sid = _choose_subject_id(tables["preference"], subject_id)
     available_subjects = sorted(tables["preference"]["subject_id"].dropna().astype(int).unique().tolist())
@@ -616,7 +641,9 @@ def run_visualization_workflow(output_dir: str | Path | None = None, subject_id:
             f"Rounds for this subject: {round_count}\n"
             f"Decision reason: {decision_reason or 'N/A'}\n"
             f"Status: {state['status']}\n"
-            f"Render count: {state['render_count']} (cached subjects: {len(subject_cache)})"
+            f"Render count: {state['render_count']} (cached subjects: {len(subject_cache)})\n\n"
+            "Run Profile:\n"
+            f"{run_profile_preview}"
         )
         ax9.text(0.0, 0.95, summary_text, va="top", fontsize=10)
 
@@ -646,7 +673,9 @@ def run_visualization_workflow(output_dir: str | Path | None = None, subject_id:
             f"Global max round: {tables['viz_ready']['round_t'].max() if not tables['viz_ready'].empty else 'N/A'}\n"
             f"Current selected subject_id: {available_subjects[state['idx']]}\n"
             f"Status: {state['status']}\n"
-            f"Render count: {state['render_count']}"
+            f"Render count: {state['render_count']}\n\n"
+            "Run Profile:\n"
+            f"{run_profile_preview}"
         )
         ax9.text(0.0, 0.95, summary_text, va="top", fontsize=10)
 

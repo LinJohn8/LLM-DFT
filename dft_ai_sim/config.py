@@ -117,6 +117,10 @@ class SimulationConfig:
     max_rounds: int = 25
     # 0 表示处理全部样本（ALL）
     max_subjects: int = 0
+    # 样本级并行线程数（每个样本内部仍是单线程轮次更新）
+    num_workers: int = 2
+    # 运行中检测到该文件存在时，触发“停止继续提交新样本并保存已完成结果”
+    stop_signal_file: str = ".stop_run"
     # rule | llm
     ai_mode: str = "rule"
     random_seed: int = 42
@@ -149,6 +153,10 @@ class SimulationConfig:
     llm_max_retries: int = 3
     llm_retry_backoff_sec: float = 1.5
     llm_temperature: float = 0.2
+    # LLM 级并发上限（同一 provider 共享），超过会自动排队等待。
+    llm_max_concurrency: int = 5
+    # 当识别为限流/并发不足/429 类错误时，最小等待秒数。
+    llm_rate_limit_wait_sec: float = 8.0
 
     # DeepSeek
     deepseek_api_key: str = ""
@@ -256,6 +264,12 @@ def load_config_from_env(config: SimulationConfig, env_file: str | Path = ".env"
         os.getenv("LLM_RETRY_BACKOFF_SEC"), config.llm_retry_backoff_sec
     )
     config.llm_temperature = _parse_float(os.getenv("LLM_TEMPERATURE"), config.llm_temperature)
+    config.llm_max_concurrency = _parse_int(
+        os.getenv("LLM_MAX_CONCURRENCY"), config.llm_max_concurrency
+    )
+    config.llm_rate_limit_wait_sec = _parse_float(
+        os.getenv("LLM_RATE_LIMIT_WAIT_SEC"), config.llm_rate_limit_wait_sec
+    )
 
     config.deepseek_api_key = os.getenv("DEEPSEEK_API_KEY", config.deepseek_api_key)
     config.deepseek_base_url = os.getenv("DEEPSEEK_BASE_URL", config.deepseek_base_url)
@@ -290,11 +304,19 @@ def load_config_from_env(config: SimulationConfig, env_file: str | Path = ".env"
     )
     config.max_rounds = _parse_int(os.getenv("MAX_ROUNDS"), config.max_rounds)
     config.max_subjects = _parse_int(os.getenv("MAX_SUBJECTS"), config.max_subjects)
+    config.num_workers = _parse_int(os.getenv("NUM_WORKERS"), config.num_workers)
+    config.stop_signal_file = os.getenv("STOP_SIGNAL_FILE", config.stop_signal_file).strip()
     config.random_seed = _parse_int(os.getenv("RANDOM_SEED"), config.random_seed)
     config.scenario_name = os.getenv("SCENARIO_NAME", config.scenario_name).strip()
 
     if config.max_subjects < 0:
         config.max_subjects = 0
+    if config.num_workers < 1:
+        config.num_workers = 1
+    if config.llm_max_concurrency < 1:
+        config.llm_max_concurrency = 1
+    if config.llm_rate_limit_wait_sec < 0:
+        config.llm_rate_limit_wait_sec = 0.0
 
     return config
 

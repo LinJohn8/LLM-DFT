@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 import argparse
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from dft_ai_sim.config import (
     load_config_from_env,
 )
 from dft_ai_sim.data_processing import load_data, preprocess_data
-from dft_ai_sim.io_utils import save_config_used
+from dft_ai_sim.io_utils import save_config_used, save_run_profile_txt
 from dft_ai_sim.simulation import run_all_subjects
 
 
@@ -41,25 +42,44 @@ def _select_llm_provider_by_env_keys(config: SimulationConfig) -> str:
     raise RuntimeError("Unable to resolve LLM provider from environment keys.")
 
 
-def _create_incremental_output_dir(base_dir: Path) -> Path:
+def _safe_tag(text: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", str(text).strip())
+    cleaned = re.sub(r"-+", "-", cleaned).strip("-_")
+    return cleaned or "unknown"
+
+
+def _build_model_suffix(config: SimulationConfig) -> str:
+    ai_mode = str(getattr(config, "ai_mode", "rule")).strip().lower()
+    if ai_mode == "llm":
+        provider = _safe_tag(str(getattr(config, "llm_provider", "unknown")).lower())
+        return f"llm-{provider}"
+    return "rule"
+
+
+def _extract_output_index(folder_name: str) -> int:
+    match = re.match(r"^output(\d+)(?:_.*)?$", folder_name)
+    if not match:
+        return -1
+    return int(match.group(1))
+
+
+def _create_incremental_output_dir(base_dir: Path, suffix: str) -> Path:
     """
     功能说明:
-    在固定输出根目录下创建递增子目录：output1/output2/...。
+    在固定输出根目录下创建递增子目录：output1_suffix/output2_suffix/...。
     """
     base_dir.mkdir(parents=True, exist_ok=True)
-    prefix = "output"
     max_idx = 0
 
     for child in base_dir.iterdir():
         if not child.is_dir():
             continue
-        if not child.name.startswith(prefix):
-            continue
-        suffix = child.name[len(prefix) :]
-        if suffix.isdigit():
-            max_idx = max(max_idx, int(suffix))
+        idx = _extract_output_index(child.name)
+        if idx >= 0:
+            max_idx = max(max_idx, idx)
 
-    run_dir = base_dir / f"{prefix}{max_idx + 1}"
+    safe_suffix = _safe_tag(suffix)
+    run_dir = base_dir / f"output{max_idx + 1}_{safe_suffix}"
     run_dir.mkdir(parents=True, exist_ok=False)
     return run_dir
 
@@ -67,7 +87,7 @@ def _create_incremental_output_dir(base_dir: Path) -> Path:
 def main() -> None:
     """
     功能说明:
-    仿真运行入口：读取数据并执行完整仿真，输出到 outputs/outputN。
+    仿真运行入口：读取数据并执行完整仿真，输出到 outputs/outputN_模型标签。
 
     核心扩展：
     - 支持 rule / llm 两种 AI 信号模式。
@@ -98,6 +118,18 @@ def main() -> None:
         type=float,
         default=None,
         help="Override decision threshold",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="Sample-level thread workers (>=1)",
+    )
+    parser.add_argument(
+        "--stop-file",
+        type=str,
+        default=None,
+        help="Graceful stop signal file path; create this file during run to stop and save partial results",
     )
     parser.add_argument(
         "--random-seed",
@@ -155,6 +187,10 @@ def main() -> None:
         config = replace(config, decision_threshold=args.decision_threshold)
     if args.max_subjects is not None:
         config = replace(config, max_subjects=max(0, args.max_subjects))
+    if args.num_workers is not None:
+        config = replace(config, num_workers=max(1, args.num_workers))
+    if args.stop_file is not None:
+        config = replace(config, stop_signal_file=args.stop_file)
     if args.random_seed is not None:
         config = replace(config, random_seed=args.random_seed)
     if args.scenario_name is not None:
@@ -167,6 +203,9 @@ def main() -> None:
         config = replace(config, prompt_version=args.prompt_version)
     if args.no_llm_fallback:
         config = replace(config, llm_fallback_to_rule=False)
+
+    if config.num_workers < 1:
+        config = replace(config, num_workers=1)
 
     if config.ai_mode == "llm":
         try:
@@ -184,7 +223,8 @@ def main() -> None:
 
     input_csv = Path(args.input_csv or config.default_input_csv)
     output_root = Path(config.default_output_dir)
-    output_dir = _create_incremental_output_dir(output_root)
+    model_suffix = _build_model_suffix(config)
+    output_dir = _create_incremental_output_dir(output_root, model_suffix)
 
     scenario_config = build_scenario_config(config.scenario_name)
 
@@ -202,12 +242,16 @@ def main() -> None:
     )
 
     config_path = save_config_used(config.to_safe_dict(), scenario_config, output_dir)
+    run_profile_path = save_run_profile_txt(config=config, scenario_config=scenario_config, output_dir=output_dir)
 
     print("Simulation completed.")
     print(f"Subjects processed: {len(processed_df)}")
     print(f"Scenario: {config.scenario_name}")
     print(f"AI mode: {config.ai_mode}")
     print(f"LLM provider: {config.llm_provider}")
+    print(f"Model suffix: {model_suffix}")
+    print(f"num_workers: {config.num_workers}")
+    print(f"stop_signal_file: {config.stop_signal_file}")
     print(f"Output root: {output_root}")
     print(f"Current run folder: {output_dir}")
     print(f"Final results: {result_bundle['paths']['final_results']}")
@@ -219,6 +263,9 @@ def main() -> None:
     print(f"Ablation summary: {result_bundle['paths']['ablation_summary']}")
     print(f"Visualization data dir: {output_dir / 'visualization_data'}")
     print(f"Config used: {config_path}")
+    print(f"Run profile: {run_profile_path}")
+    if result_bundle.get("interrupted", False):
+        print(f"Interrupted: True ({result_bundle.get('interrupt_reason', '')})")
 
 
 if __name__ == "__main__":

@@ -665,3 +665,55 @@ def save_config_used(config_used: Dict[str, object], scenario_config: Dict[str, 
     with path.open("w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
     return path
+
+
+def save_run_profile_txt(config, scenario_config: Dict[str, object], output_dir: str | Path) -> Path:
+    """
+    保存 run_profile.txt，记录本次运行采用的静态配置与模型信息。
+
+    说明：
+    - 该文件便于人工快速查看，也可被可视化模块读取展示。
+    - 仅记录静态参数，不记录逐轮动态变量。
+    """
+    target_dir = _ensure_dir(Path(output_dir))
+    path = target_dir / "run_profile.txt"
+
+    ai_mode = str(getattr(config, "ai_mode", "rule")).strip().lower()
+    llm_provider = str(getattr(config, "llm_provider", "")).strip().lower()
+    if ai_mode == "llm":
+        model_tag = f"llm-{llm_provider or 'unknown'}"
+    else:
+        model_tag = "rule"
+
+    options = scenario_config.get("options", [])
+    option_names = [str(opt.get("name", "")) for opt in options]
+
+    lines = [
+        "run_profile_version: v1",
+        f"model_tag: {model_tag}",
+        f"ai_mode: {ai_mode}",
+        f"llm_provider: {llm_provider}",
+        f"scenario_name: {getattr(config, 'scenario_name', '')}",
+        f"option_names: {', '.join(option_names)}",
+        f"decision_threshold: {float(getattr(config, 'decision_threshold', 0.0)):.6f}",
+        f"max_rounds: {int(getattr(config, 'max_rounds', 0))}",
+        f"max_subjects: {int(getattr(config, 'max_subjects', 0))}",
+        f"num_workers: {int(getattr(config, 'num_workers', 2))}",
+        f"random_seed: {int(getattr(config, 'random_seed', 0))}",
+        f"prompt_version: {getattr(config, 'prompt_version', '')}",
+        f"llm_temperature: {float(getattr(config, 'llm_temperature', 0.0)):.6f}",
+        f"llm_max_concurrency: {int(getattr(config, 'llm_max_concurrency', 5))}",
+        f"llm_rate_limit_wait_sec: {float(getattr(config, 'llm_rate_limit_wait_sec', 0.0)):.6f}",
+        f"llm_timeout_sec: {int(getattr(config, 'llm_timeout_sec', 0))}",
+        f"llm_max_retries: {int(getattr(config, 'llm_max_retries', 0))}",
+        f"llm_retry_backoff_sec: {float(getattr(config, 'llm_retry_backoff_sec', 0.0)):.6f}",
+        f"stop_signal_file: {getattr(config, 'stop_signal_file', '')}",
+        f"gamma_h: {float(getattr(config, 'gamma_h', 0.0)):.6f}",
+        f"lambda_h: {float(getattr(config, 'lambda_h', 0.0)):.6f}",
+        f"beta_0: {float(getattr(config, 'beta_0', 0.0)):.6f}",
+        f"phi_h: {float(getattr(config, 'phi_h', 0.0)):.6f}",
+        f"theta_h: {float(getattr(config, 'theta_h', 0.0)):.6f}",
+        f"noise_scale: {float(getattr(config, 'noise_scale', 0.0)):.6f}",
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    return path
