@@ -116,6 +116,15 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 .\.venv\Scripts\python main.py --ai-mode rule
 ```
 
+机制拆分实验（不改 DFT 主方程）：
+
+```bash
+.\.venv\Scripts\python main.py --ai-mode rule --experiment-mode human_only --max-subjects 10
+.\.venv\Scripts\python main.py --ai-mode rule --experiment-mode attention_only --max-subjects 10
+.\.venv\Scripts\python main.py --ai-mode rule --experiment-mode evaluation_only --max-subjects 10
+.\.venv\Scripts\python main.py --ai-mode rule --experiment-mode full_ai --max-subjects 10
+```
+
 LLM 模式（自动按 `.env` key 选择 provider）：
 
 ```bash
@@ -360,3 +369,32 @@ AI mode is 'llm' but no AI key found...
 .\.venv\Scripts\python main.py --ai-mode rule --max-subjects 100 --max-rounds 500
 
 ```
+
+---
+
+## 7. 稳健性分析（Sensitivity Analysis）
+
+该入口执行“单参数逐一扫描（one-parameter-at-a-time）”，不是自动调参寻优。
+
+扫描参数：
+- `gamma_h`
+- `lambda_h`
+- `beta_0`
+- `decision_threshold`
+
+运行示例：
+
+```bash
+.\.venv\Scripts\python sensitivity_main.py --ai-mode rule --max-subjects 20
+```
+
+可加机制模式：
+
+```bash
+.\.venv\Scripts\python sensitivity_main.py --ai-mode rule --experiment-mode full_ai --max-subjects 20
+```
+
+输出：
+- `outputs/outputN_.../analysis/sensitivity/sensitivity_summary.csv`
+- 每个参数值的子运行结果在：
+  - `outputs/outputN_.../analysis/sensitivity/runs/<parameter>_<value>/`

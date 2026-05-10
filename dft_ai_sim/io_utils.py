@@ -22,6 +22,7 @@ def _as_json(value) -> str:
 def _flatten_step_state(step: Dict[str, object]) -> Dict[str, object]:
     row: Dict[str, object] = {
         "subject_id": step["subject_id"],
+        "experiment_mode": step.get("experiment_mode", ""),
         "round_t": step["round_t"],
         "Q_t_ai": step["Q_t_ai"],
         "decision_flag": step["decision_flag"],
@@ -31,6 +32,7 @@ def _flatten_step_state(step: Dict[str, object]) -> Dict[str, object]:
         "ai_dominance_strength": step.get("ai_dominance_strength", np.nan),
         "C": _as_json(step["C"]),
         "W0_h": _as_json(step["W0_h"]),
+        "M0_h": _as_json(step.get("M0_h", np.nan)),
         "W_t_h": _as_json(step["W_t_h"]),
         "M_t_h": _as_json(step["M_t_h"]),
         "P_t_h": _as_json(step["P_t_h"]),
@@ -69,6 +71,7 @@ def _flatten_step_state(step: Dict[str, object]) -> Dict[str, object]:
 def _flatten_ai_log(log: Dict[str, object]) -> Dict[str, object]:
     row = {
         "subject_id": log["subject_id"],
+        "experiment_mode": log.get("experiment_mode", ""),
         "round_t": log["round_t"],
         "Q_t_ai": log["Q_t_ai"],
         "A_t_ai": _as_json(log["A_t_ai"]),
@@ -100,6 +103,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
 
     for step in trajectory_logs:
         sid = step["subject_id"]
+        mode = step.get("experiment_mode", "")
         round_t = step["round_t"]
         attrs = step["attribute_names"]
         options = step["option_names"]
@@ -118,6 +122,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
             rows.append(
                 {
                     "subject_id": sid,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "layer": "attention",
                     "option": "",
@@ -129,6 +134,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
             rows.append(
                 {
                     "subject_id": sid,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "layer": "attention",
                     "option": "",
@@ -140,6 +146,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
             rows.append(
                 {
                     "subject_id": sid,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "layer": "ai_attention",
                     "option": "",
@@ -153,6 +160,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
             rows.append(
                 {
                     "subject_id": sid,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "layer": "preference",
                     "option": opt,
@@ -164,6 +172,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
             rows.append(
                 {
                     "subject_id": sid,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "layer": "valence",
                     "option": opt,
@@ -175,6 +184,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
             rows.append(
                 {
                     "subject_id": sid,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "layer": "noise",
                     "option": opt,
@@ -188,6 +198,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 rows.append(
                     {
                         "subject_id": sid,
+                        "experiment_mode": mode,
                         "round_t": round_t,
                         "layer": "evaluation",
                         "option": opt,
@@ -199,6 +210,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 rows.append(
                     {
                         "subject_id": sid,
+                        "experiment_mode": mode,
                         "round_t": round_t,
                         "layer": "evaluation_ref",
                         "option": opt,
@@ -210,6 +222,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 rows.append(
                     {
                         "subject_id": sid,
+                        "experiment_mode": mode,
                         "round_t": round_t,
                         "layer": "uncertainty",
                         "option": opt,
@@ -223,6 +236,7 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
             rows.append(
                 {
                     "subject_id": sid,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "layer": "ai_scalar",
                     "option": "",
@@ -431,6 +445,7 @@ def save_ablation_summary(
     if final_df.empty:
         summary = {
             "ai_mode": getattr(config, "ai_mode", "rule"),
+            "experiment_mode": getattr(config, "experiment_mode", "full_ai"),
             "llm_provider": getattr(config, "llm_provider", ""),
             "num_subjects": 0,
             "mean_decision_round": np.nan,
@@ -445,6 +460,7 @@ def save_ablation_summary(
         decision_reason = final_df.get("decision_reason", pd.Series([], dtype=str)).astype(str)
         summary = {
             "ai_mode": getattr(config, "ai_mode", "rule"),
+            "experiment_mode": getattr(config, "experiment_mode", "full_ai"),
             "llm_provider": getattr(config, "llm_provider", ""),
             "num_subjects": int(final_df["subject_id"].nunique()),
             "mean_decision_round": float(decision_round.mean()),
@@ -459,6 +475,120 @@ def save_ablation_summary(
         }
 
     pd.DataFrame([summary]).to_csv(path, index=False, encoding="utf-8-sig")
+    return path
+
+
+def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    a = np.asarray(a, dtype=float).ravel()
+    b = np.asarray(b, dtype=float).ravel()
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if denom <= 1e-12:
+        return np.nan
+    return float(np.dot(a, b) / denom)
+
+
+def _compute_decision_stability(p_series: List[np.ndarray], last_n: int = 5) -> Dict[str, object]:
+    if not p_series:
+        return {"decision_stability": np.nan, "top_option_switch_count_last_n": np.nan}
+    n = min(last_n, len(p_series))
+    tail = p_series[-n:]
+    tops = [int(np.argmax(np.asarray(p, dtype=float))) for p in tail]
+    switch_count = 0
+    for i in range(1, len(tops)):
+        if tops[i] != tops[i - 1]:
+            switch_count += 1
+    return {
+        "decision_stability": 1 if switch_count == 0 else 0,
+        "top_option_switch_count_last_n": int(switch_count),
+    }
+
+
+def save_mechanism_metrics(
+    final_results: Iterable[Dict[str, object]],
+    trajectory_logs: Iterable[Dict[str, object]],
+    output_dir: str | Path,
+) -> Path:
+    """
+    保存机制解释指标：analysis/mechanism_metrics.csv
+    说明：该文件属于 Auxiliary Analytics，不进入DFT主方程。
+    """
+    target_dir = _ensure_dir(Path(output_dir) / "analysis")
+    path = target_dir / "mechanism_metrics.csv"
+
+    final_map = {int(row.get("subject_id")): row for row in list(final_results)}
+    traj_by_sid: Dict[int, List[Dict[str, object]]] = {}
+    for step in trajectory_logs:
+        sid = int(step["subject_id"])
+        traj_by_sid.setdefault(sid, []).append(step)
+
+    rows: List[Dict[str, object]] = []
+    for sid, steps in traj_by_sid.items():
+        steps = sorted(steps, key=lambda x: int(x.get("round_t", 0)))
+        if not steps:
+            continue
+        first = steps[0]
+        last = steps[-1]
+
+        mode = str(last.get("experiment_mode", ""))
+        w0 = np.asarray(first["W0_h"], dtype=float)
+        w_final = np.asarray(last["W_t_h"], dtype=float)
+        m0 = np.asarray(first.get("M0_h", first["M_t_h"]), dtype=float)
+        m_final = np.asarray(last["M_t_h"], dtype=float)
+        m_ai_final = np.asarray(last.get("M_t_ai", np.nan), dtype=float)
+
+        attention_shift = float(np.linalg.norm(w_final - w0))
+        eval_revision = float(np.linalg.norm(m_final - m0))
+
+        cum_att = 0.0
+        prev_w = w0
+        for step in steps:
+            cur_w = np.asarray(step["W_t_h"], dtype=float)
+            cum_att += float(np.linalg.norm(cur_w - prev_w))
+            prev_w = cur_w
+
+        cum_eval = 0.0
+        prev_m = m0
+        for step in steps:
+            cur_m = np.asarray(step["M_t_h"], dtype=float)
+            cum_eval += float(np.linalg.norm(cur_m - prev_m))
+            prev_m = cur_m
+
+        p_final = np.asarray(last["P_t_h"], dtype=float)
+        if len(p_final) >= 2:
+            sorted_pref = np.sort(p_final)
+            pref_margin = float(sorted_pref[-1] - sorted_pref[-2])
+        else:
+            pref_margin = float(p_final[0]) if len(p_final) == 1 else np.nan
+
+        if mode == "human_only":
+            alignment = np.nan
+        else:
+            alignment = _cosine_similarity(m_final, m_ai_final)
+
+        stability = _compute_decision_stability(
+            [np.asarray(step["P_t_h"], dtype=float) for step in steps],
+            last_n=min(5, len(steps)),
+        )
+
+        final_row = final_map.get(sid, {})
+        rows.append(
+            {
+                "subject_id": sid,
+                "experiment_mode": mode,
+                "final_choice": final_row.get("final_choice", ""),
+                "decision_round": final_row.get("decision_round", np.nan),
+                "attention_shift": attention_shift,
+                "cumulative_attention_shift": cum_att,
+                "evaluation_revision": eval_revision,
+                "cumulative_evaluation_revision": cum_eval,
+                "preference_margin": pref_margin,
+                "final_alignment_to_ai": alignment,
+                "decision_stability": stability["decision_stability"],
+                "top_option_switch_count_last_n": stability["top_option_switch_count_last_n"],
+            }
+        )
+
+    pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8-sig")
     return path
 
 
@@ -497,6 +627,7 @@ def build_visualization_tables(
 
     for step in trajectory:
         subject_id = step["subject_id"]
+        mode = step.get("experiment_mode", "")
         round_t = step["round_t"]
         options = step["option_names"]
         attrs = step["attribute_names"]
@@ -510,6 +641,7 @@ def build_visualization_tables(
             pref_records.append(
                 {
                     "subject_id": subject_id,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "option": opt,
                     "preference": float(p_t[i]),
@@ -520,6 +652,7 @@ def build_visualization_tables(
             att_records.append(
                 {
                     "subject_id": subject_id,
+                    "experiment_mode": mode,
                     "round_t": round_t,
                     "attribute": attr,
                     "attention": float(w_t[k]),
@@ -532,8 +665,9 @@ def build_visualization_tables(
             for k, attr in enumerate(attrs):
                 eval_records.append(
                     {
-                        "subject_id": subject_id,
-                        "round_t": round_t,
+                    "subject_id": subject_id,
+                    "experiment_mode": mode,
+                    "round_t": round_t,
                         "option": opt,
                         "attribute": attr,
                         "evaluation": float(m_t[i, k]),
@@ -543,6 +677,7 @@ def build_visualization_tables(
         dominance_records.append(
             {
                 "subject_id": subject_id,
+                "experiment_mode": mode,
                 "round_t": round_t,
                 "human_strength": float(step.get("human_dominance_strength", np.nan)),
                 "ai_strength": float(step.get("ai_dominance_strength", np.nan)),
@@ -563,6 +698,7 @@ def build_visualization_tables(
         [
             {
                 "subject_id": log["subject_id"],
+                "experiment_mode": log.get("experiment_mode", ""),
                 "round_t": log["round_t"],
                 "Q_t_ai": log["Q_t_ai"],
             }
@@ -597,6 +733,7 @@ def build_visualization_tables(
     ai_lookup = {(r["subject_id"], r["round_t"]): r for _, r in ai_df.iterrows()} if not ai_df.empty else {}
     for step in trajectory:
         subject_id = step["subject_id"]
+        mode = step.get("experiment_mode", "")
         round_t = step["round_t"]
         attrs = step["attribute_names"]
         options = step["option_names"]
@@ -606,6 +743,7 @@ def build_visualization_tables(
         ai_row = ai_lookup.get((subject_id, round_t), None)
         row = {
             "subject_id": subject_id,
+            "experiment_mode": mode,
             "round_t": round_t,
             "winner_option": step["winner_option"],
             "max_preference_current": float(np.max(p_t)),
@@ -696,6 +834,7 @@ def save_run_profile_txt(config, scenario_config: Dict[str, object], output_dir:
         f"deepseek_model: {getattr(config, 'deepseek_model', '')}",
         f"deepseek_thinking_type: {getattr(config, 'deepseek_thinking_type', '')}",
         f"scenario_name: {getattr(config, 'scenario_name', '')}",
+        f"experiment_mode: {getattr(config, 'experiment_mode', 'full_ai')}",
         f"option_names: {', '.join(option_names)}",
         f"decision_threshold: {float(getattr(config, 'decision_threshold', 0.0)):.6f}",
         f"max_rounds: {int(getattr(config, 'max_rounds', 0))}",

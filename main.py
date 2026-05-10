@@ -158,6 +158,13 @@ def main() -> None:
         help="AI signal generation mode",
     )
     parser.add_argument(
+        "--experiment-mode",
+        type=str,
+        choices=["human_only", "attention_only", "evaluation_only", "full_ai"],
+        default=None,
+        help="Mechanism isolation mode",
+    )
+    parser.add_argument(
         "--llm-provider",
         type=str,
         choices=["deepseek", "minimax_openai", "minimax_anthropic"],
@@ -197,6 +204,8 @@ def main() -> None:
         config = replace(config, scenario_name=args.scenario_name)
     if args.ai_mode is not None:
         config = replace(config, ai_mode=args.ai_mode)
+    if args.experiment_mode is not None:
+        config = replace(config, experiment_mode=args.experiment_mode)
     if args.llm_provider is not None:
         config = replace(config, llm_provider=args.llm_provider)
     if args.prompt_version is not None:
@@ -248,6 +257,7 @@ def main() -> None:
     print(f"Subjects processed: {len(processed_df)}")
     print(f"Scenario: {config.scenario_name}")
     print(f"AI mode: {config.ai_mode}")
+    print(f"Experiment mode: {config.experiment_mode}")
     print(f"LLM provider: {config.llm_provider}")
     print(f"Model suffix: {model_suffix}")
     print(f"num_workers: {config.num_workers}")
@@ -261,6 +271,7 @@ def main() -> None:
     print(f"LLM audit logs: {result_bundle['paths']['llm_audit_logs']}")
     print(f"Validation summary: {result_bundle['paths']['validation_summary']}")
     print(f"Ablation summary: {result_bundle['paths']['ablation_summary']}")
+    print(f"Mechanism metrics: {result_bundle['paths']['mechanism_metrics']}")
     print(f"Visualization data dir: {output_dir / 'visualization_data'}")
     print(f"Config used: {config_path}")
     print(f"Run profile: {run_profile_path}")

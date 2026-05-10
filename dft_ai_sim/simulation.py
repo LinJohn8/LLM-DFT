@@ -29,6 +29,7 @@ from .io_utils import (
     save_ai_logs,
     save_final_results,
     save_llm_audit_logs,
+    save_mechanism_metrics,
     save_trajectory_logs,
     save_trajectory_logs_long,
     save_validation_reports,
@@ -101,11 +102,17 @@ def run_single_subject_simulation(
 
     W0_h = build_initial_attention(attribute_profile)
     W_t_h = W0_h.copy()
-    M_t_h = build_initial_evaluation(attribute_profile, scenario_config)
+    M0_h = build_initial_evaluation(attribute_profile, scenario_config)
+    M_t_h = M0_h.copy()
     P_t_h = build_initial_preference(attribute_profile, scenario_config)
     U_t_h = build_initial_uncertainty(attribute_profile, scenario_config)
 
     C = build_comparison_matrix(num_options)
+    experiment_mode = str(getattr(config, "experiment_mode", "full_ai")).strip().lower()
+    if experiment_mode not in {"human_only", "attention_only", "evaluation_only", "full_ai"}:
+        experiment_mode = "full_ai"
+    use_ai_attention = experiment_mode in {"attention_only", "full_ai"}
+    use_ai_evaluation = experiment_mode in {"evaluation_only", "full_ai"}
 
     trajectory_logs: List[Dict[str, object]] = []
     ai_logs: List[Dict[str, object]] = []
@@ -133,12 +140,30 @@ def run_single_subject_simulation(
         M_t_ai = np.asarray(ai_payload["M_t_ai"], dtype=float)
         Q_t_ai = float(ai_payload["Q_t_ai"])
 
-        W_t1_h = update_attention(W_t_h, W0_h, A_t_ai, Q_t_ai, config)
-        M_t1_h = update_evaluation(M_t_h, M_t_ai, W_t1_h, config)
+        if use_ai_attention:
+            W_t1_h = update_attention(W_t_h, W0_h, A_t_ai, Q_t_ai, config)
+        else:
+            # 机制隔离实验：禁用AI attention拉动，仅保留baseline回归项。
+            W_t1_h = update_attention(W_t_h, W0_h, W_t_h, 0.0, config)
+
+        if use_ai_evaluation:
+            M_t1_h = update_evaluation(M_t_h, M_t_ai, W_t1_h, config)
+        else:
+            # 机制隔离实验：禁用AI evaluation修正。
+            M_t1_h = np.clip(M_t_h.copy(), 0.0, 1.0)
+
+        if experiment_mode == "full_ai":
+            uncertainty_ref = M_t_ai
+            q_for_uncertainty = Q_t_ai
+        else:
+            # 机制隔离实验：避免AI通过uncertainty间接进入系统。
+            uncertainty_ref = M_t1_h
+            q_for_uncertainty = 1.0
+
         U_t1_h = compute_local_uncertainty(
             M_t1_h,
-            M_t_ai,
-            Q_t_ai,
+            uncertainty_ref,
+            q_for_uncertainty,
             history={"M_history": m_history},
             params=config,
         )
@@ -156,15 +181,17 @@ def run_single_subject_simulation(
         winner_option = option_names[winner_idx]
 
         human_strength = float(np.dot(W_t1_h, W0_h))
-        ai_strength = float(Q_t_ai * np.mean(np.abs(A_t_ai - W0_h)))
+        ai_strength = float(Q_t_ai * np.mean(np.abs(A_t_ai - W0_h))) if use_ai_attention else 0.0
 
         step_state = {
             "subject_id": subject_id,
+            "experiment_mode": experiment_mode,
             "round_t": round_t,
             "attribute_names": attribute_names,
             "option_names": option_names,
             "C": C.copy(),
             "W0_h": W0_h.copy(),
+            "M0_h": M0_h.copy(),
             "W_t_h": W_t1_h.copy(),
             "M_t_h": M_t1_h.copy(),
             "P_t_h": P_t1_h.copy(),
@@ -186,6 +213,7 @@ def run_single_subject_simulation(
         ai_logs.append(
             {
                 "subject_id": subject_id,
+                "experiment_mode": experiment_mode,
                 "round_t": round_t,
                 "attribute_names": attribute_names,
                 "option_names": option_names,
@@ -218,6 +246,7 @@ def run_single_subject_simulation(
     final_choice_idx = int(np.argmax(P_t_h))
     final_result = {
         "subject_id": subject_id,
+        "experiment_mode": experiment_mode,
         "final_choice": option_names[final_choice_idx],
         "decision_round": int(final_round),
         "decision_reason": final_reason,
@@ -364,6 +393,7 @@ def run_all_subjects(
                     all_final_results.append(
                         {
                             "subject_id": subject_id,
+                            "experiment_mode": str(getattr(config, "experiment_mode", "full_ai")),
                             "final_choice": "ERROR",
                             "decision_round": 0,
                             "decision_reason": f"simulation_failed: {exc}",
@@ -412,6 +442,7 @@ def run_all_subjects(
                         all_final_results.append(
                             {
                                 "subject_id": subject_id,
+                                "experiment_mode": str(getattr(config, "experiment_mode", "full_ai")),
                                 "final_choice": "ERROR",
                                 "decision_round": 0,
                                 "decision_reason": f"simulation_failed: {exc}",
@@ -489,6 +520,11 @@ def run_all_subjects(
         config=config,
         output_dir=output_dir,
     )
+    mechanism_metrics_path = save_mechanism_metrics(
+        all_final_results,
+        all_trajectory_logs,
+        output_dir=output_dir,
+    )
 
     return {
         "final_results": all_final_results,
@@ -503,6 +539,7 @@ def run_all_subjects(
             "ai_logs": ai_path,
             "llm_audit_logs": llm_audit_path,
             "ablation_summary": ablation_path,
+            "mechanism_metrics": mechanism_metrics_path,
             **validation_paths,
             **viz_paths,
         },

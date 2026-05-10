@@ -106,6 +106,14 @@ SCENARIO_LIBRARY: Dict[str, Dict[str, object]] = {
     },
 }
 
+# One-parameter-at-a-time robustness scan grid (not for automatic optimization).
+SENSITIVITY_GRID: Dict[str, List[float]] = {
+    "gamma_h": [0.03, 0.06, 0.10, 0.15],
+    "lambda_h": [0.10, 0.15, 0.22, 0.30],
+    "beta_0": [0.15, 0.22, 0.28, 0.35, 0.45],
+    "decision_threshold": [0.75, 0.80, 0.85, 0.90],
+}
+
 
 @dataclass
 class SimulationConfig:
@@ -113,6 +121,7 @@ class SimulationConfig:
 
     # ===== Pre-run configurable parameters (safe quick experiment controls) =====
     scenario_name: str = "wellbeing_default"
+    experiment_mode: str = "full_ai"  # human_only | attention_only | evaluation_only | full_ai
     decision_threshold: float = 0.85
     max_rounds: int = 25
     # 0 表示处理全部样本（ALL）
@@ -126,15 +135,15 @@ class SimulationConfig:
     random_seed: int = 42
 
     # ===== Method parameters (do not change for quick experiment) =====
-    gamma_h: float = 0.25
-    lambda_h: float = 0.50
-    beta_0: float = 0.35
-    phi_h: float = 0.78
-    theta_h: float = 0.45
-    noise_scale: float = 0.08
+    gamma_h: float = 0.06
+    lambda_h: float = 0.22
+    beta_0: float = 0.28
+    phi_h: float = 0.80
+    theta_h: float = 0.40
+    noise_scale: float = 0.05
 
     uncertainty_diff_weight: float = 0.55
-    uncertainty_conf_weight: float = 0.30
+    uncertainty_conf_weight: float = 0.20
     uncertainty_history_weight: float = 0.15
 
     ai_salience_round_decay: float = 0.85
@@ -254,6 +263,7 @@ def load_config_from_env(config: SimulationConfig, env_file: str | Path = ".env"
         pass
 
     config.ai_mode = os.getenv("AI_MODE", config.ai_mode).strip().lower()
+    config.experiment_mode = os.getenv("EXPERIMENT_MODE", config.experiment_mode).strip().lower()
     config.llm_provider = os.getenv("LLM_PROVIDER", config.llm_provider).strip().lower()
     config.llm_fallback_to_rule = _parse_bool(
         os.getenv("LLM_FALLBACK_TO_RULE"), config.llm_fallback_to_rule
@@ -322,6 +332,8 @@ def load_config_from_env(config: SimulationConfig, env_file: str | Path = ".env"
         config.llm_max_concurrency = 1
     if config.llm_rate_limit_wait_sec < 0:
         config.llm_rate_limit_wait_sec = 0.0
+    if config.experiment_mode not in {"human_only", "attention_only", "evaluation_only", "full_ai"}:
+        config.experiment_mode = "full_ai"
 
     return config
 

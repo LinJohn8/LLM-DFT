@@ -177,14 +177,34 @@ def _rule_generate_ai_attribute_salience(
     config,
 ) -> np.ndarray:
     _, _, scenario_matrix = get_scenario_matrix(scenario_config)
-    dispersion = scenario_matrix.std(axis=0)
+    profile = np.asarray(subject_state["attribute_profile"], dtype=float)
     uncertainty_attr = np.asarray(subject_state["U_t_h"], dtype=float).mean(axis=0)
+    w_t = np.asarray(subject_state["W_t_h"], dtype=float)
+    p_t = np.asarray(subject_state["P_t_h"], dtype=float)
 
-    info_signal = _normalize_nonnegative(0.55 * dispersion + 0.45 * uncertainty_attr)
-    uniform_signal = np.ones_like(info_signal) / len(info_signal)
+    # Operationalization: 通过“个体短板 + 方案可分性 + 当前不确定性 + 竞争焦点”
+    # 构造方向性 salience（不改 DFT 主机制，仅增强 AI signal 质量）。
+    profile_need_signal = 1.0 - profile
+    scenario_dispersion_signal = scenario_matrix.std(axis=0)
 
+    # 取当前最竞争的两个选项，聚焦其分歧属性。
+    if len(p_t) >= 2:
+        top2 = np.argsort(p_t)[-2:]
+        competition_focus_signal = np.abs(scenario_matrix[top2[1]] - scenario_matrix[top2[0]])
+    else:
+        competition_focus_signal = np.zeros_like(profile_need_signal)
+
+    # 随轮次从“探索”过渡到“聚焦”：保留少量当前注意惯性，避免跳变过猛。
     explore_weight = float(config.ai_salience_round_decay ** max(round_t - 1, 0))
-    salience = explore_weight * uniform_signal + (1.0 - explore_weight) * info_signal
+    directional = (
+        0.38 * profile_need_signal
+        + 0.27 * scenario_dispersion_signal
+        + 0.20 * uncertainty_attr
+        + 0.15 * competition_focus_signal
+    )
+    directional = _normalize_nonnegative(directional)
+
+    salience = (1.0 - 0.25 * explore_weight) * directional + 0.25 * explore_weight * w_t
     return _normalize_nonnegative(salience)
 
 
@@ -198,12 +218,21 @@ def _rule_generate_ai_option_scores(
     profile = np.asarray(subject_state["attribute_profile"], dtype=float)
     w_t_h = np.asarray(subject_state["W_t_h"], dtype=float)
     p_t_h = np.asarray(subject_state["P_t_h"], dtype=float)
+    u_t_h = np.asarray(subject_state["U_t_h"], dtype=float)
 
-    m_ai = 0.70 * scenario_matrix + 0.30 * profile.reshape(1, -1)
+    # 个体化 reference：同时考虑方案模板、个体画像、当前注意结构。
+    profile_row = profile.reshape(1, -1)
+    attn_weighted_profile = np.clip(profile_row + 0.10 * (w_t_h.reshape(1, -1) - 0.2), 0.0, 1.0)
+    m_ai = 0.62 * scenario_matrix + 0.28 * attn_weighted_profile + 0.10 * profile_row
 
     leading_option = int(np.argmax(p_t_h))
-    reinforce_strength = min(0.15, 0.03 * round_t)
+    reinforce_strength = min(0.12, 0.025 * round_t)
     m_ai[leading_option] = np.clip(m_ai[leading_option] + reinforce_strength * w_t_h, 0.0, 1.0)
+
+    # 不确定性高的属性上，轻微回归方案模板，降低过拟合个体噪声。
+    u_attr = np.clip(u_t_h.mean(axis=0), 0.0, 1.0)
+    shrink = 0.12 * u_attr.reshape(1, -1)
+    m_ai = (1.0 - shrink) * m_ai + shrink * scenario_matrix
 
     return np.clip(m_ai, 0.0, 1.0)
 
@@ -548,10 +577,35 @@ class LLMProviderBase(BaseAIProvider, ABC):
     def _generate_option_scores(
         self, subject_state: Dict[str, object], round_t: int
     ) -> Tuple[np.ndarray, Dict[str, object]]:
+        profile = np.asarray(subject_state["attribute_profile"], dtype=float)
+        w_t_h = np.asarray(subject_state["W_t_h"], dtype=float)
+        p_t_h = np.asarray(subject_state["P_t_h"], dtype=float)
+        u_t_h = np.asarray(subject_state["U_t_h"], dtype=float)
+
+        profile_json = json.dumps(
+            {self.attribute_names[i]: float(profile[i]) for i in range(len(self.attribute_names))},
+            ensure_ascii=False,
+        )
+        w_json = json.dumps(
+            {self.attribute_names[i]: float(w_t_h[i]) for i in range(len(self.attribute_names))},
+            ensure_ascii=False,
+        )
+        u_json = json.dumps(
+            {self.attribute_names[i]: float(u_t_h[:, i].mean()) for i in range(len(self.attribute_names))},
+            ensure_ascii=False,
+        )
+        p_json = json.dumps(
+            {self.option_names[i]: float(p_t_h[i]) for i in range(len(self.option_names))},
+            ensure_ascii=False,
+        )
         prompt = self._render_prompt(
             "option_scores_prompt.md",
             {
                 "options_text": _format_options_text(self.scenario_config),
+                "subject_profile": profile_json,
+                "current_W": w_json,
+                "current_U": u_json,
+                "current_P": p_json,
             },
         )
         llm_context = {
