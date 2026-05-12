@@ -1,8 +1,15 @@
 ﻿你是一位专业决策分析师。
 
-现在有三个候选生活方案：
+现在有以下候选生活方案：
 
 {options_text}
+
+可用候选方案名称如下：
+{option_names_json}
+
+请严格使用上述候选方案原始名称作为 JSON 顶层 key。
+不要使用 Option_A / Option_B / Option_C 作为占位名，除非候选方案本身就叫这些名称。
+JSON 顶层 key 必须与候选方案名称完全一致。
 
 当前用户画像（五维）：
 {subject_profile}
@@ -39,21 +46,21 @@
 
 输出格式：
 {
-  "Option_A": {
+  "<exact_option_name_1>": {
     "health": ?,
     "social": ?,
     "achievement": ?,
     "emotion": ?,
     "resource": ?
   },
-  "Option_B": {
+  "<exact_option_name_2>": {
     "health": ?,
     "social": ?,
     "achievement": ?,
     "emotion": ?,
     "resource": ?
   },
-  "Option_C": {
+  "<exact_option_name_3>": {
     "health": ?,
     "social": ?,
     "achievement": ?,

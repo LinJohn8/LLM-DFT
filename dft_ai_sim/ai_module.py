@@ -334,10 +334,59 @@ class BaseAIProvider(ABC):
     ) -> Tuple[float, Dict[str, object]]:
         raise NotImplementedError
 
+    def _apply_signal_stability(
+        self,
+        a_t_ai: np.ndarray,
+        m_t_ai: np.ndarray,
+        q_t_ai: float,
+        subject_state: Dict[str, object],
+        round_t: int,
+    ) -> Tuple[np.ndarray, np.ndarray, float, Dict[str, object]]:
+        """
+        Apply optional stable/volatile AI signal treatment.
+
+        This belongs to experimental design. It changes AI signal volatility
+        before the signals enter the fixed DFT update equations.
+        """
+        mode = str(getattr(self.config, "ai_signal_stability_mode", "stable")).strip().lower()
+        if mode != "volatile":
+            return (
+                _normalize_nonnegative(a_t_ai),
+                np.clip(m_t_ai, 0.0, 1.0),
+                _clip01(q_t_ai),
+                {"ai_signal_stability_mode": "stable"},
+            )
+
+        sid = int(subject_state.get("subject_id", 0) or 0)
+        seed = int(getattr(self.config, "random_seed", 42)) + sid * 1009 + int(round_t) * 9173
+        rng = np.random.default_rng(seed)
+
+        sal_noise = float(getattr(self.config, "ai_volatile_salience_noise", 0.10))
+        eval_noise = float(getattr(self.config, "ai_volatile_evaluation_noise", 0.08))
+        conf_noise = float(getattr(self.config, "ai_volatile_confidence_noise", 0.08))
+
+        a_new = _normalize_nonnegative(np.asarray(a_t_ai, dtype=float) + rng.normal(0.0, sal_noise, size=len(a_t_ai)))
+        m_new = np.clip(np.asarray(m_t_ai, dtype=float) + rng.normal(0.0, eval_noise, size=np.asarray(m_t_ai).shape), 0.0, 1.0)
+        q_new = _clip01(float(q_t_ai) + float(rng.normal(0.0, conf_noise)))
+        return (
+            a_new,
+            m_new,
+            q_new,
+            {
+                "ai_signal_stability_mode": "volatile",
+                "salience_noise": sal_noise,
+                "evaluation_noise": eval_noise,
+                "confidence_noise": conf_noise,
+            },
+        )
+
     def generate_ai_signals(self, subject_state: Dict[str, object], round_t: int) -> Dict[str, object]:
         a_t_ai, audit_sal = self._generate_attribute_salience(subject_state, round_t)
         m_t_ai, audit_scores = self._generate_option_scores(subject_state, round_t)
         q_t_ai, audit_conf = self._generate_confidence(subject_state, round_t, a_t_ai, m_t_ai)
+        a_t_ai, m_t_ai, q_t_ai, audit_stability = self._apply_signal_stability(
+            a_t_ai, m_t_ai, q_t_ai, subject_state, round_t
+        )
         return {
             "A_t_ai": np.asarray(a_t_ai, dtype=float),
             "M_t_ai": np.asarray(m_t_ai, dtype=float),
@@ -351,6 +400,7 @@ class BaseAIProvider(ABC):
                 "attribute_salience": audit_sal,
                 "option_scores": audit_scores,
                 "confidence": audit_conf,
+                "signal_stability": audit_stability,
             },
         }
 
@@ -403,6 +453,12 @@ class LLMProviderBase(BaseAIProvider, ABC):
     def _send_prompt(self, prompt_text: str) -> Dict[str, object]:
         """Return dict with keys: text, token_usage(optional)."""
         raise NotImplementedError
+
+    def _effective_temperature(self) -> float:
+        base = float(getattr(self.config, "llm_temperature", 0.2))
+        if str(getattr(self.config, "ai_signal_stability_mode", "stable")).strip().lower() == "volatile":
+            return float(np.clip(base + 0.35, 0.0, 1.2))
+        return base
 
     def _emit_runtime_event(
         self,
@@ -494,29 +550,42 @@ class LLMProviderBase(BaseAIProvider, ABC):
         if not isinstance(data, dict):
             raise ValueError("Option scores output must be JSON object.")
 
-        option_lookup = {_canonical_name(name): name for name in self.option_names}
         attr_lookup = {_canonical_name(name): name for name in self.attribute_names}
 
         matrix = np.full((len(self.option_names), len(self.attribute_names)), 0.5, dtype=float)
+        missing_options: List[str] = []
+        invalid_attributes: List[str] = []
 
-        for raw_option, attr_obj in data.items():
-            canon_opt = _canonical_name(raw_option)
-            if canon_opt not in option_lookup:
+        # Strictly reconstruct matrix in scenario option order. Extra keys are ignored;
+        # missing exact option names trigger fallback so non-default scenarios stay safe.
+        for i, option_name in enumerate(self.option_names):
+            attr_obj = data.get(option_name)
+            if attr_obj is None:
+                missing_options.append(option_name)
                 continue
-            option_name = option_lookup[canon_opt]
-            i = self.option_names.index(option_name)
-
             if not isinstance(attr_obj, dict):
+                missing_options.append(option_name)
                 continue
 
             for raw_attr, score in attr_obj.items():
                 canon_attr = _canonical_name(raw_attr)
                 if canon_attr not in attr_lookup:
+                    invalid_attributes.append(str(raw_attr))
                     continue
                 attr_name = attr_lookup[canon_attr]
                 k = self.attribute_names.index(attr_name)
                 matrix[i, k] = _clip01(float(score))
 
+        if missing_options:
+            raise ValueError(
+                "Missing exact option score keys: "
+                + ", ".join(missing_options)
+                + f". Expected exact keys: {self.option_names}"
+            )
+        self._last_option_score_warnings = {
+            "extra_option_keys": [k for k in data.keys() if k not in self.option_names],
+            "invalid_attributes": invalid_attributes,
+        }
         return np.clip(matrix, 0.0, 1.0)
 
     def _parse_scalar(self, raw_text: str, preferred_key: str) -> float:
@@ -532,18 +601,120 @@ class LLMProviderBase(BaseAIProvider, ABC):
             raise ValueError(f"No numeric value found for {preferred_key}.")
         return _clip01(val)
 
+    def _format_state_jsons(self, subject_state: Dict[str, object]) -> Dict[str, str]:
+        profile = np.asarray(subject_state["attribute_profile"], dtype=float)
+        w_t_h = np.asarray(subject_state["W_t_h"], dtype=float)
+        p_t_h = np.asarray(subject_state["P_t_h"], dtype=float)
+        u_t_h = np.asarray(subject_state["U_t_h"], dtype=float)
+        return {
+            "subject_profile": json.dumps(
+                {self.attribute_names[i]: float(profile[i]) for i in range(len(self.attribute_names))},
+                ensure_ascii=False,
+            ),
+            "current_W": json.dumps(
+                {self.attribute_names[i]: float(w_t_h[i]) for i in range(len(self.attribute_names))},
+                ensure_ascii=False,
+            ),
+            "current_U": json.dumps(
+                {self.attribute_names[i]: float(u_t_h[:, i].mean()) for i in range(len(self.attribute_names))},
+                ensure_ascii=False,
+            ),
+            "current_P": json.dumps(
+                {self.option_names[i]: float(p_t_h[i]) for i in range(len(self.option_names))},
+                ensure_ascii=False,
+            ),
+        }
+
+    def _parse_unified_signals(self, raw_text: str) -> Tuple[np.ndarray, np.ndarray, float]:
+        data = _safe_json_loads(raw_text)
+        if not isinstance(data, dict):
+            raise ValueError("Unified output must be a JSON object.")
+
+        sal_obj = data.get("A_t_ai", {})
+        if not isinstance(sal_obj, dict):
+            raise ValueError("A_t_ai must be a JSON object.")
+        a_t_ai = _normalize_nonnegative(
+            np.asarray([float(sal_obj.get(attr, 0.0)) for attr in self.attribute_names], dtype=float)
+        )
+
+        m_obj = data.get("M_t_ai", {})
+        if not isinstance(m_obj, dict):
+            raise ValueError("M_t_ai must be a JSON object.")
+        m_t_ai = self._parse_option_scores(json.dumps(m_obj, ensure_ascii=False))
+
+        q_raw = data.get("Q_t_ai", data.get("confidence", np.nan))
+        q_t_ai = _clip01(float(q_raw))
+        return a_t_ai, m_t_ai, q_t_ai
+
+    def _generate_unified_signals(
+        self, subject_state: Dict[str, object], round_t: int
+    ) -> Tuple[np.ndarray, np.ndarray, float, Dict[str, object]]:
+        state_jsons = self._format_state_jsons(subject_state)
+        prompt = self._render_prompt(
+            "unified_signals_prompt.md",
+            {
+                "options_text": _format_options_text(self.scenario_config),
+                "option_names_json": json.dumps(self.option_names, ensure_ascii=False),
+                **state_jsons,
+            },
+        )
+        llm_context = {
+            "subject_id": subject_state.get("subject_id", ""),
+            "round_t": round_t,
+            "signal": "unified_signals",
+        }
+        resp = self._call_llm_with_retry(prompt, llm_context=llm_context)
+        raw_text = str(resp.get("text", ""))
+        try:
+            a_t_ai, m_t_ai, q_t_ai = self._parse_unified_signals(raw_text)
+        except Exception as exc:
+            self._emit_runtime_event(
+                llm_context=llm_context,
+                status="parse_error",
+                attempt=int(resp.get("attempt", 1)),
+                text=raw_text,
+                detail=str(exc),
+            )
+            raise ValueError(f"LLM unified signal parse error: {exc}. raw={raw_text[:400]}") from exc
+        return a_t_ai, m_t_ai, q_t_ai, {
+            "prompt_file": "unified_signals_prompt.md",
+            "prompt_text": prompt,
+            "raw_text": raw_text,
+            "attempt": resp.get("attempt", 1),
+            "token_usage": resp.get("token_usage", {}),
+            "warnings": getattr(self, "_last_option_score_warnings", {}),
+        }
+
+    def generate_ai_signals(self, subject_state: Dict[str, object], round_t: int) -> Dict[str, object]:
+        if str(getattr(self.config, "llm_generation_mode", "split_calls")).strip().lower() == "unified_call":
+            a_t_ai, m_t_ai, q_t_ai, audit_unified = self._generate_unified_signals(subject_state, round_t)
+            a_t_ai, m_t_ai, q_t_ai, audit_stability = self._apply_signal_stability(
+                a_t_ai, m_t_ai, q_t_ai, subject_state, round_t
+            )
+            return {
+                "A_t_ai": np.asarray(a_t_ai, dtype=float),
+                "M_t_ai": np.asarray(m_t_ai, dtype=float),
+                "Q_t_ai": float(q_t_ai),
+                "provider": self.provider_name,
+                "model": self.model_name,
+                "mode": self.mode_name,
+                "prompt_version": getattr(self.config, "prompt_version", "v1"),
+                "fallback_used": False,
+                "_audit": {
+                    "unified_signals": audit_unified,
+                    "signal_stability": audit_stability,
+                },
+            }
+        return super().generate_ai_signals(subject_state, round_t)
+
     def _generate_attribute_salience(
         self, subject_state: Dict[str, object], round_t: int
     ) -> Tuple[np.ndarray, Dict[str, object]]:
-        profile = np.asarray(subject_state["attribute_profile"], dtype=float)
-        profile_json = json.dumps(
-            {self.attribute_names[i]: float(profile[i]) for i in range(len(self.attribute_names))},
-            ensure_ascii=False,
-        )
+        state_jsons = self._format_state_jsons(subject_state)
         prompt = self._render_prompt(
             "attribute_salience_prompt.md",
             {
-                "subject_profile": profile_json,
+                "subject_profile": state_jsons["subject_profile"],
                 "options_text": _format_options_text(self.scenario_config),
             },
         )
@@ -577,35 +748,16 @@ class LLMProviderBase(BaseAIProvider, ABC):
     def _generate_option_scores(
         self, subject_state: Dict[str, object], round_t: int
     ) -> Tuple[np.ndarray, Dict[str, object]]:
-        profile = np.asarray(subject_state["attribute_profile"], dtype=float)
-        w_t_h = np.asarray(subject_state["W_t_h"], dtype=float)
-        p_t_h = np.asarray(subject_state["P_t_h"], dtype=float)
-        u_t_h = np.asarray(subject_state["U_t_h"], dtype=float)
-
-        profile_json = json.dumps(
-            {self.attribute_names[i]: float(profile[i]) for i in range(len(self.attribute_names))},
-            ensure_ascii=False,
-        )
-        w_json = json.dumps(
-            {self.attribute_names[i]: float(w_t_h[i]) for i in range(len(self.attribute_names))},
-            ensure_ascii=False,
-        )
-        u_json = json.dumps(
-            {self.attribute_names[i]: float(u_t_h[:, i].mean()) for i in range(len(self.attribute_names))},
-            ensure_ascii=False,
-        )
-        p_json = json.dumps(
-            {self.option_names[i]: float(p_t_h[i]) for i in range(len(self.option_names))},
-            ensure_ascii=False,
-        )
+        state_jsons = self._format_state_jsons(subject_state)
         prompt = self._render_prompt(
             "option_scores_prompt.md",
             {
                 "options_text": _format_options_text(self.scenario_config),
-                "subject_profile": profile_json,
-                "current_W": w_json,
-                "current_U": u_json,
-                "current_P": p_json,
+                "option_names_json": json.dumps(self.option_names, ensure_ascii=False),
+                "subject_profile": state_jsons["subject_profile"],
+                "current_W": state_jsons["current_W"],
+                "current_U": state_jsons["current_U"],
+                "current_P": state_jsons["current_P"],
             },
         )
         llm_context = {
@@ -632,6 +784,7 @@ class LLMProviderBase(BaseAIProvider, ABC):
             "raw_text": raw_text,
             "attempt": resp.get("attempt", 1),
             "token_usage": resp.get("token_usage", {}),
+            "warnings": getattr(self, "_last_option_score_warnings", {}),
         }
 
     def _generate_confidence(
@@ -708,7 +861,7 @@ class DeepSeekProvider(LLMProviderBase):
                 {"role": "user", "content": prompt_text},
             ],
             stream=False,
-            temperature=float(self.config.llm_temperature),
+            temperature=self._effective_temperature(),
             extra_body={"thinking": {"type": thinking_type}},
             timeout=float(self.config.llm_timeout_sec),
         )
@@ -760,7 +913,7 @@ class MiniMaxOpenAIProvider(LLMProviderBase):
                 {"role": "user", "content": prompt_text},
             ],
             extra_body=extra_body,
-            temperature=float(self.config.llm_temperature),
+            temperature=self._effective_temperature(),
             timeout=float(self.config.llm_timeout_sec),
         )
         msg = resp.choices[0].message
@@ -821,7 +974,7 @@ class MiniMaxAnthropicProvider(LLMProviderBase):
                     "content": [{"type": "text", "text": prompt_text}],
                 }
             ],
-            temperature=float(self.config.llm_temperature),
+            temperature=self._effective_temperature(),
         )
 
         text_parts: List[str] = []

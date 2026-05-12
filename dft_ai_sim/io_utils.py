@@ -23,6 +23,9 @@ def _flatten_step_state(step: Dict[str, object]) -> Dict[str, object]:
     row: Dict[str, object] = {
         "subject_id": step["subject_id"],
         "experiment_mode": step.get("experiment_mode", ""),
+        "scenario_name": step.get("scenario_name", ""),
+        "prior_certainty_score": step.get("prior_certainty_score", np.nan),
+        "prior_group": step.get("prior_group", ""),
         "round_t": step["round_t"],
         "Q_t_ai": step["Q_t_ai"],
         "decision_flag": step["decision_flag"],
@@ -72,6 +75,8 @@ def _flatten_ai_log(log: Dict[str, object]) -> Dict[str, object]:
     row = {
         "subject_id": log["subject_id"],
         "experiment_mode": log.get("experiment_mode", ""),
+        "prior_certainty_score": log.get("prior_certainty_score", np.nan),
+        "prior_group": log.get("prior_group", ""),
         "round_t": log["round_t"],
         "Q_t_ai": log["Q_t_ai"],
         "A_t_ai": _as_json(log["A_t_ai"]),
@@ -104,6 +109,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
     for step in trajectory_logs:
         sid = step["subject_id"]
         mode = step.get("experiment_mode", "")
+        prior_score = step.get("prior_certainty_score", np.nan)
+        prior_group = step.get("prior_group", "")
         round_t = step["round_t"]
         attrs = step["attribute_names"]
         options = step["option_names"]
@@ -123,6 +130,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 {
                     "subject_id": sid,
                     "experiment_mode": mode,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "layer": "attention",
                     "option": "",
@@ -135,6 +144,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 {
                     "subject_id": sid,
                     "experiment_mode": mode,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "layer": "attention",
                     "option": "",
@@ -147,6 +158,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 {
                     "subject_id": sid,
                     "experiment_mode": mode,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "layer": "ai_attention",
                     "option": "",
@@ -161,6 +174,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 {
                     "subject_id": sid,
                     "experiment_mode": mode,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "layer": "preference",
                     "option": opt,
@@ -173,6 +188,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 {
                     "subject_id": sid,
                     "experiment_mode": mode,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "layer": "valence",
                     "option": opt,
@@ -185,6 +202,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 {
                     "subject_id": sid,
                     "experiment_mode": mode,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "layer": "noise",
                     "option": opt,
@@ -199,6 +218,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                     {
                         "subject_id": sid,
                         "experiment_mode": mode,
+                        "prior_certainty_score": prior_score,
+                        "prior_group": prior_group,
                         "round_t": round_t,
                         "layer": "evaluation",
                         "option": opt,
@@ -211,6 +232,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                     {
                         "subject_id": sid,
                         "experiment_mode": mode,
+                        "prior_certainty_score": prior_score,
+                        "prior_group": prior_group,
                         "round_t": round_t,
                         "layer": "evaluation_ref",
                         "option": opt,
@@ -223,6 +246,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                     {
                         "subject_id": sid,
                         "experiment_mode": mode,
+                        "prior_certainty_score": prior_score,
+                        "prior_group": prior_group,
                         "round_t": round_t,
                         "layer": "uncertainty",
                         "option": opt,
@@ -237,6 +262,8 @@ def _build_trajectory_long_rows(trajectory_logs: Iterable[Dict[str, object]]) ->
                 {
                     "subject_id": sid,
                     "experiment_mode": mode,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "layer": "ai_scalar",
                     "option": "",
@@ -575,6 +602,11 @@ def save_mechanism_metrics(
             {
                 "subject_id": sid,
                 "experiment_mode": mode,
+                "scenario_name": last.get("scenario_name", final_row.get("scenario_name", "")),
+                "prior_certainty_score": final_row.get(
+                    "prior_certainty_score", last.get("prior_certainty_score", np.nan)
+                ),
+                "prior_group": final_row.get("prior_group", last.get("prior_group", "")),
                 "final_choice": final_row.get("final_choice", ""),
                 "decision_round": final_row.get("decision_round", np.nan),
                 "attention_shift": attention_shift,
@@ -590,6 +622,189 @@ def save_mechanism_metrics(
 
     pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8-sig")
     return path
+
+
+def save_autonomy_metrics(
+    trajectory_logs: Iterable[Dict[str, object]],
+    output_dir: str | Path,
+) -> Path:
+    """
+    Save autonomy-compression indicators by subject-round.
+
+    AAC/EAC/HSR are auxiliary analytics. They explain whether AI references
+    align with human attention/evaluation states; they never enter DFT updates.
+    """
+    target_dir = _ensure_dir(Path(output_dir) / "analysis")
+    path = target_dir / "autonomy_metrics.csv"
+    rows: List[Dict[str, object]] = []
+
+    for step in trajectory_logs:
+        w_t = np.asarray(step["W_t_h"], dtype=float)
+        a_ai = np.asarray(step.get("A_t_ai", np.nan), dtype=float)
+        m_t = np.asarray(step["M_t_h"], dtype=float)
+        m0 = np.asarray(step.get("M0_h", m_t), dtype=float)
+        m_ai = np.asarray(step.get("M_t_ai", np.nan), dtype=float)
+        rows.append(
+            {
+                "subject_id": step["subject_id"],
+                "round_t": step["round_t"],
+                "experiment_mode": step.get("experiment_mode", ""),
+                "scenario_name": step.get("scenario_name", ""),
+                "prior_certainty_score": step.get("prior_certainty_score", np.nan),
+                "prior_group": step.get("prior_group", ""),
+                "AAC": _cosine_similarity(w_t, a_ai),
+                "EAC": _cosine_similarity(m_t, m_ai),
+                "HSR": _cosine_similarity(m_t, m0),
+            }
+        )
+
+    pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8-sig")
+    return path
+
+
+def save_path_dependence_metrics(
+    final_results: Iterable[Dict[str, object]],
+    trajectory_logs: Iterable[Dict[str, object]],
+    output_dir: str | Path,
+) -> Path:
+    """
+    Save path-dependence / lock-in indicators.
+
+    These metrics are designed for ISR/OS-style mechanism interpretation:
+    they quantify whether early top preferences persist into final choices.
+    """
+    target_dir = _ensure_dir(Path(output_dir) / "analysis")
+    path = target_dir / "path_dependence_metrics.csv"
+    final_map = {int(row.get("subject_id")): row for row in list(final_results)}
+    traj_by_sid: Dict[int, List[Dict[str, object]]] = {}
+    for step in trajectory_logs:
+        sid = int(step["subject_id"])
+        traj_by_sid.setdefault(sid, []).append(step)
+
+    rows: List[Dict[str, object]] = []
+    for sid, steps in traj_by_sid.items():
+        steps = sorted(steps, key=lambda x: int(x.get("round_t", 0)))
+        if not steps:
+            continue
+        option_names = list(steps[-1].get("option_names", []))
+        top_indices = [int(np.argmax(np.asarray(step["P_t_h"], dtype=float))) for step in steps]
+        top_options = [option_names[i] if i < len(option_names) else str(i) for i in top_indices]
+        switch_count = int(sum(1 for i in range(1, len(top_options)) if top_options[i] != top_options[i - 1]))
+
+        final_choice = str(final_map.get(sid, {}).get("final_choice", top_options[-1]))
+        early_window = min(3, len(top_options))
+        early_top = top_options[early_window - 1]
+        early_alignment = 1 if early_top == final_choice else 0
+
+        try:
+            first_final_idx = top_options.index(final_choice)
+            tail = top_options[first_final_idx:]
+            lock_in_rate = float(sum(1 for opt in tail if opt == final_choice) / max(1, len(tail)))
+        except ValueError:
+            lock_in_rate = 0.0
+
+        rows.append(
+            {
+                "subject_id": sid,
+                "experiment_mode": steps[-1].get("experiment_mode", ""),
+                "scenario_name": steps[-1].get("scenario_name", ""),
+                "prior_certainty_score": steps[-1].get("prior_certainty_score", np.nan),
+                "prior_group": steps[-1].get("prior_group", ""),
+                "final_choice": final_choice,
+                "early_round_top_option": early_top,
+                "early_alignment_rate": early_alignment,
+                "preference_lock_in_rate": lock_in_rate,
+                "top_option_switch_count": switch_count,
+                "total_rounds": len(steps),
+            }
+        )
+
+    pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8-sig")
+    return path
+
+
+def generate_mechanism_summary_tables(
+    output_dir: str | Path,
+) -> Dict[str, Path]:
+    """
+    Generate grouped summary tables for publication-style analysis.
+
+    Outputs:
+    - experiment_mode_summary.csv
+    - prior_group_summary.csv
+    - scenario_summary.csv
+    """
+    root = Path(output_dir)
+    analysis_dir = _ensure_dir(root / "analysis")
+    final_path = root / "final_results" / "final_results.csv"
+    mechanism_path = analysis_dir / "mechanism_metrics.csv"
+    autonomy_path = analysis_dir / "autonomy_metrics.csv"
+    path_dep_path = analysis_dir / "path_dependence_metrics.csv"
+
+    final_df = pd.read_csv(final_path) if final_path.exists() else pd.DataFrame()
+    mechanism_df = pd.read_csv(mechanism_path) if mechanism_path.exists() else pd.DataFrame()
+    autonomy_df = pd.read_csv(autonomy_path) if autonomy_path.exists() else pd.DataFrame()
+    path_df = pd.read_csv(path_dep_path) if path_dep_path.exists() else pd.DataFrame()
+
+    if not autonomy_df.empty:
+        autonomy_subject = autonomy_df.groupby("subject_id", as_index=False)[["AAC", "EAC", "HSR"]].mean()
+    else:
+        autonomy_subject = pd.DataFrame(columns=["subject_id", "AAC", "EAC", "HSR"])
+
+    merged = mechanism_df.copy()
+    if not merged.empty and not autonomy_subject.empty:
+        merged = merged.merge(autonomy_subject, on="subject_id", how="left")
+    if not merged.empty and not path_df.empty:
+        merged = merged.merge(
+            path_df[
+                [
+                    "subject_id",
+                    "early_alignment_rate",
+                    "preference_lock_in_rate",
+                    "top_option_switch_count",
+                ]
+            ],
+            on="subject_id",
+            how="left",
+        )
+    if not merged.empty and "scenario_name" not in merged.columns:
+        if "scenario_name" in final_df.columns:
+            merged = merged.merge(final_df[["subject_id", "scenario_name"]], on="subject_id", how="left")
+        else:
+            merged["scenario_name"] = ""
+
+    metric_cols = [
+        "attention_shift",
+        "evaluation_revision",
+        "AAC",
+        "EAC",
+        "HSR",
+        "decision_round",
+        "preference_margin",
+        "early_alignment_rate",
+        "preference_lock_in_rate",
+        "top_option_switch_count",
+    ]
+
+    def _summary(group_col: str) -> pd.DataFrame:
+        if merged.empty or group_col not in merged.columns:
+            return pd.DataFrame(columns=[group_col, "num_subjects"] + [f"mean_{c}" for c in metric_cols])
+        valid_cols = [c for c in metric_cols if c in merged.columns]
+        out = merged.groupby(group_col, dropna=False).agg(
+            num_subjects=("subject_id", "nunique"),
+            **{f"mean_{c}": (c, "mean") for c in valid_cols},
+        )
+        return out.reset_index()
+
+    paths = {
+        "experiment_mode_summary": analysis_dir / "experiment_mode_summary.csv",
+        "prior_group_summary": analysis_dir / "prior_group_summary.csv",
+        "scenario_summary": analysis_dir / "scenario_summary.csv",
+    }
+    _summary("experiment_mode").to_csv(paths["experiment_mode_summary"], index=False, encoding="utf-8-sig")
+    _summary("prior_group").to_csv(paths["prior_group_summary"], index=False, encoding="utf-8-sig")
+    _summary("scenario_name").to_csv(paths["scenario_summary"], index=False, encoding="utf-8-sig")
+    return paths
 
 
 def build_visualization_tables(
@@ -622,12 +837,17 @@ def build_visualization_tables(
 
     pref_records = []
     att_records = []
+    attention_alignment_records = []
     eval_records = []
+    evaluation_alignment_records = []
     dominance_records = []
 
     for step in trajectory:
         subject_id = step["subject_id"]
         mode = step.get("experiment_mode", "")
+        scenario_name = step.get("scenario_name", "")
+        prior_score = step.get("prior_certainty_score", np.nan)
+        prior_group = step.get("prior_group", "")
         round_t = step["round_t"]
         options = step["option_names"]
         attrs = step["attribute_names"]
@@ -636,12 +856,17 @@ def build_visualization_tables(
         w_t = np.asarray(step["W_t_h"], dtype=float)
         w0 = np.asarray(step["W0_h"], dtype=float)
         m_t = np.asarray(step["M_t_h"], dtype=float)
+        a_t = np.asarray(step.get("A_t_ai", np.full_like(w_t, np.nan)), dtype=float)
+        m_ai = np.asarray(step.get("M_t_ai", np.full_like(m_t, np.nan)), dtype=float)
 
         for i, opt in enumerate(options):
             pref_records.append(
                 {
                     "subject_id": subject_id,
                     "experiment_mode": mode,
+                    "scenario_name": scenario_name,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "option": opt,
                     "preference": float(p_t[i]),
@@ -653,11 +878,28 @@ def build_visualization_tables(
                 {
                     "subject_id": subject_id,
                     "experiment_mode": mode,
+                    "scenario_name": scenario_name,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                     "attribute": attr,
                     "attention": float(w_t[k]),
                     "baseline_attention": float(w0[k]),
                     "attention_shift": float(w_t[k] - w0[k]),
+                }
+            )
+            attention_alignment_records.append(
+                {
+                    "subject_id": subject_id,
+                    "experiment_mode": mode,
+                    "scenario_name": scenario_name,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
+                    "round_t": round_t,
+                    "attribute": attr,
+                    "W0_h": float(w0[k]),
+                    "W_t_h": float(w_t[k]),
+                    "A_t_ai": float(a_t[k]) if k < len(a_t) else np.nan,
                 }
             )
 
@@ -667,10 +909,28 @@ def build_visualization_tables(
                     {
                     "subject_id": subject_id,
                     "experiment_mode": mode,
+                    "scenario_name": scenario_name,
+                    "prior_certainty_score": prior_score,
+                    "prior_group": prior_group,
                     "round_t": round_t,
                         "option": opt,
                         "attribute": attr,
                         "evaluation": float(m_t[i, k]),
+                    }
+                )
+                evaluation_alignment_records.append(
+                    {
+                        "subject_id": subject_id,
+                        "experiment_mode": mode,
+                        "scenario_name": scenario_name,
+                        "prior_certainty_score": prior_score,
+                        "prior_group": prior_group,
+                        "round_t": round_t,
+                        "option": opt,
+                        "attribute": attr,
+                        "M_h": float(m_t[i, k]),
+                        "M_ai": float(m_ai[i, k]) if m_ai.shape == m_t.shape else np.nan,
+                        "difference": float(abs(m_t[i, k] - m_ai[i, k])) if m_ai.shape == m_t.shape else np.nan,
                     }
                 )
 
@@ -678,6 +938,9 @@ def build_visualization_tables(
             {
                 "subject_id": subject_id,
                 "experiment_mode": mode,
+                "scenario_name": scenario_name,
+                "prior_certainty_score": prior_score,
+                "prior_group": prior_group,
                 "round_t": round_t,
                 "human_strength": float(step.get("human_dominance_strength", np.nan)),
                 "ai_strength": float(step.get("ai_dominance_strength", np.nan)),
@@ -691,7 +954,9 @@ def build_visualization_tables(
 
     pref_df = pd.DataFrame(pref_records)
     att_df = pd.DataFrame(att_records)
+    attention_alignment_df = pd.DataFrame(attention_alignment_records)
     eval_df = pd.DataFrame(eval_records)
+    evaluation_alignment_df = pd.DataFrame(evaluation_alignment_records)
     dominance_df = pd.DataFrame(dominance_records)
 
     ai_df = pd.DataFrame(
@@ -699,6 +964,9 @@ def build_visualization_tables(
             {
                 "subject_id": log["subject_id"],
                 "experiment_mode": log.get("experiment_mode", ""),
+                "scenario_name": log.get("scenario_name", ""),
+                "prior_certainty_score": log.get("prior_certainty_score", np.nan),
+                "prior_group": log.get("prior_group", ""),
                 "round_t": log["round_t"],
                 "Q_t_ai": log["Q_t_ai"],
             }
@@ -734,6 +1002,9 @@ def build_visualization_tables(
     for step in trajectory:
         subject_id = step["subject_id"]
         mode = step.get("experiment_mode", "")
+        scenario_name = step.get("scenario_name", "")
+        prior_score = step.get("prior_certainty_score", np.nan)
+        prior_group = step.get("prior_group", "")
         round_t = step["round_t"]
         attrs = step["attribute_names"]
         options = step["option_names"]
@@ -744,6 +1015,9 @@ def build_visualization_tables(
         row = {
             "subject_id": subject_id,
             "experiment_mode": mode,
+            "scenario_name": scenario_name,
+            "prior_certainty_score": prior_score,
+            "prior_group": prior_group,
             "round_t": round_t,
             "winner_option": step["winner_option"],
             "max_preference_current": float(np.max(p_t)),
@@ -768,8 +1042,14 @@ def build_visualization_tables(
     paths["attention_trajectory"] = target_dir / "attention_trajectory.csv"
     att_df.to_csv(paths["attention_trajectory"], index=False, encoding="utf-8-sig")
 
+    paths["attention_alignment_long"] = target_dir / "attention_alignment_long.csv"
+    attention_alignment_df.to_csv(paths["attention_alignment_long"], index=False, encoding="utf-8-sig")
+
     paths["evaluation_heatmap_long"] = target_dir / "evaluation_heatmap_long.csv"
     eval_df.to_csv(paths["evaluation_heatmap_long"], index=False, encoding="utf-8-sig")
+
+    paths["evaluation_alignment_long"] = target_dir / "evaluation_alignment_long.csv"
+    evaluation_alignment_df.to_csv(paths["evaluation_alignment_long"], index=False, encoding="utf-8-sig")
 
     paths["confidence_trace"] = target_dir / "confidence_trace.csv"
     ai_df.to_csv(paths["confidence_trace"], index=False, encoding="utf-8-sig")
@@ -834,7 +1114,13 @@ def save_run_profile_txt(config, scenario_config: Dict[str, object], output_dir:
         f"deepseek_model: {getattr(config, 'deepseek_model', '')}",
         f"deepseek_thinking_type: {getattr(config, 'deepseek_thinking_type', '')}",
         f"scenario_name: {getattr(config, 'scenario_name', '')}",
+        f"scenario_difficulty: {getattr(config, 'scenario_difficulty', '')}",
         f"experiment_mode: {getattr(config, 'experiment_mode', 'full_ai')}",
+        f"feedback_mode: {getattr(config, 'feedback_mode', 'engineering')}",
+        f"uncertainty_mode: {getattr(config, 'uncertainty_mode', 'legacy')}",
+        f"mapping_profile_version: {getattr(config, 'mapping_profile_version', 'equal_weight')}",
+        f"llm_generation_mode: {getattr(config, 'llm_generation_mode', 'split_calls')}",
+        f"ai_signal_stability_mode: {getattr(config, 'ai_signal_stability_mode', 'stable')}",
         f"option_names: {', '.join(option_names)}",
         f"decision_threshold: {float(getattr(config, 'decision_threshold', 0.0)):.6f}",
         f"max_rounds: {int(getattr(config, 'max_rounds', 0))}",
@@ -853,8 +1139,11 @@ def save_run_profile_txt(config, scenario_config: Dict[str, object], output_dir:
         f"lambda_h: {float(getattr(config, 'lambda_h', 0.0)):.6f}",
         f"beta_0: {float(getattr(config, 'beta_0', 0.0)):.6f}",
         f"phi_h: {float(getattr(config, 'phi_h', 0.0)):.6f}",
+        f"alpha_h: {float(getattr(config, 'alpha_h', 0.0)):.6f}",
+        f"delta_h: {float(getattr(config, 'delta_h', 0.0)):.6f}",
         f"theta_h: {float(getattr(config, 'theta_h', 0.0)):.6f}",
         f"noise_scale: {float(getattr(config, 'noise_scale', 0.0)):.6f}",
+        f"prior_certainty_threshold: {float(getattr(config, 'prior_certainty_threshold', 0.0)):.6f}",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
     return path

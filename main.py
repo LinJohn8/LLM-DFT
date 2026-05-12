@@ -10,9 +10,11 @@ from dft_ai_sim.config import (
     SimulationConfig,
     build_scenario_config,
     load_config_from_env,
+    resolve_scenario_name,
 )
 from dft_ai_sim.data_processing import load_data, preprocess_data
 from dft_ai_sim.io_utils import save_config_used, save_run_profile_txt
+from dft_ai_sim.analysis_pipeline import run_full_analysis_pipeline
 from dft_ai_sim.simulation import run_all_subjects
 
 
@@ -140,9 +142,16 @@ def main() -> None:
     parser.add_argument(
         "--scenario-name",
         type=str,
-        choices=sorted(SCENARIO_LIBRARY.keys()),
+        choices=sorted(list(SCENARIO_LIBRARY.keys()) + ["auto"]),
         default=None,
         help="Scenario key in dft_ai_sim.config.SCENARIO_LIBRARY",
+    )
+    parser.add_argument(
+        "--scenario-difficulty",
+        type=str,
+        choices=["low_conflict", "high_conflict"],
+        default=None,
+        help="Scenario difficulty shortcut used when --scenario-name auto",
     )
     parser.add_argument(
         "--env-file",
@@ -163,6 +172,41 @@ def main() -> None:
         choices=["human_only", "attention_only", "evaluation_only", "full_ai"],
         default=None,
         help="Mechanism isolation mode",
+    )
+    parser.add_argument(
+        "--feedback-mode",
+        type=str,
+        choices=["engineering", "paper"],
+        default=None,
+        help="Feedback matrix construction mode",
+    )
+    parser.add_argument(
+        "--uncertainty-mode",
+        type=str,
+        choices=["legacy", "paper_aligned"],
+        default=None,
+        help="Local uncertainty construction mode",
+    )
+    parser.add_argument(
+        "--mapping-profile-version",
+        type=str,
+        choices=["equal_weight", "theory_weighted", "resource_light"],
+        default=None,
+        help="Attribute mapping operationalization version",
+    )
+    parser.add_argument(
+        "--llm-generation-mode",
+        type=str,
+        choices=["split_calls", "unified_call"],
+        default=None,
+        help="LLM signal generation mode",
+    )
+    parser.add_argument(
+        "--ai-signal-stability-mode",
+        type=str,
+        choices=["stable", "volatile"],
+        default=None,
+        help="AI signal stability condition",
     )
     parser.add_argument(
         "--llm-provider",
@@ -202,10 +246,22 @@ def main() -> None:
         config = replace(config, random_seed=args.random_seed)
     if args.scenario_name is not None:
         config = replace(config, scenario_name=args.scenario_name)
+    if args.scenario_difficulty is not None:
+        config = replace(config, scenario_difficulty=args.scenario_difficulty)
     if args.ai_mode is not None:
         config = replace(config, ai_mode=args.ai_mode)
     if args.experiment_mode is not None:
         config = replace(config, experiment_mode=args.experiment_mode)
+    if args.feedback_mode is not None:
+        config = replace(config, feedback_mode=args.feedback_mode)
+    if args.uncertainty_mode is not None:
+        config = replace(config, uncertainty_mode=args.uncertainty_mode)
+    if args.mapping_profile_version is not None:
+        config = replace(config, mapping_profile_version=args.mapping_profile_version)
+    if args.llm_generation_mode is not None:
+        config = replace(config, llm_generation_mode=args.llm_generation_mode)
+    if args.ai_signal_stability_mode is not None:
+        config = replace(config, ai_signal_stability_mode=args.ai_signal_stability_mode)
     if args.llm_provider is not None:
         config = replace(config, llm_provider=args.llm_provider)
     if args.prompt_version is not None:
@@ -235,6 +291,8 @@ def main() -> None:
     model_suffix = _build_model_suffix(config)
     output_dir = _create_incremental_output_dir(output_root, model_suffix)
 
+    resolved_scenario_name = resolve_scenario_name(config.scenario_name, config.scenario_difficulty)
+    config = replace(config, scenario_name=resolved_scenario_name)
     scenario_config = build_scenario_config(config.scenario_name)
 
     raw_df = load_data(input_csv)
@@ -252,12 +310,18 @@ def main() -> None:
 
     config_path = save_config_used(config.to_safe_dict(), scenario_config, output_dir)
     run_profile_path = save_run_profile_txt(config=config, scenario_config=scenario_config, output_dir=output_dir)
+    paper_table_paths = run_full_analysis_pipeline(output_dir)
 
     print("Simulation completed.")
     print(f"Subjects processed: {len(processed_df)}")
     print(f"Scenario: {config.scenario_name}")
     print(f"AI mode: {config.ai_mode}")
     print(f"Experiment mode: {config.experiment_mode}")
+    print(f"Feedback mode: {config.feedback_mode}")
+    print(f"Uncertainty mode: {config.uncertainty_mode}")
+    print(f"Mapping version: {config.mapping_profile_version}")
+    print(f"LLM generation mode: {config.llm_generation_mode}")
+    print(f"AI signal stability: {config.ai_signal_stability_mode}")
     print(f"LLM provider: {config.llm_provider}")
     print(f"Model suffix: {model_suffix}")
     print(f"num_workers: {config.num_workers}")
@@ -275,6 +339,7 @@ def main() -> None:
     print(f"Visualization data dir: {output_dir / 'visualization_data'}")
     print(f"Config used: {config_path}")
     print(f"Run profile: {run_profile_path}")
+    print(f"Final paper tables dir: {output_dir / 'analysis' / 'final_paper_tables'}")
     if result_bundle.get("interrupted", False):
         print(f"Interrupted: True ({result_bundle.get('interrupt_reason', '')})")
 

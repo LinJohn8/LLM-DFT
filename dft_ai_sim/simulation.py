@@ -24,12 +24,15 @@ from .dynamics import (
 )
 from .io_utils import (
     build_visualization_tables,
+    generate_mechanism_summary_tables,
     log_step_state,
     save_ablation_summary,
     save_ai_logs,
+    save_autonomy_metrics,
     save_final_results,
     save_llm_audit_logs,
     save_mechanism_metrics,
+    save_path_dependence_metrics,
     save_trajectory_logs,
     save_trajectory_logs_long,
     save_validation_reports,
@@ -41,6 +44,54 @@ from .mapping import (
     build_initial_uncertainty,
     map_row_to_attribute_profile,
 )
+
+
+def compute_prior_certainty_score(W0_h: np.ndarray, U0_h: np.ndarray, P0_h: np.ndarray, config) -> Tuple[float, str]:
+    """
+    Compute subject prior certainty before AI enters the dynamic loop.
+    This is an analysis grouping variable, not a DFT state update term.
+    """
+    w0 = np.asarray(W0_h, dtype=float)
+    u0 = np.asarray(U0_h, dtype=float)
+    p0 = np.asarray(P0_h, dtype=float)
+
+    max_concentration = 1.0 - (1.0 / max(1, len(w0)))
+    attention_concentration = (float(np.max(w0) - np.mean(w0)) / max(1e-12, max_concentration))
+    attention_concentration = float(np.clip(attention_concentration, 0.0, 1.0))
+
+    low_uncertainty = float(np.clip(1.0 - float(np.mean(u0)), 0.0, 1.0))
+
+    if len(p0) >= 2:
+        pref_sorted = np.sort(p0)
+        preference_clarity = float(pref_sorted[-1] - pref_sorted[-2])
+    elif len(p0) == 1:
+        preference_clarity = float(abs(p0[0]))
+    else:
+        preference_clarity = 0.0
+    preference_clarity = float(np.clip(preference_clarity, 0.0, 1.0))
+
+    weights = np.asarray(
+        [
+            float(getattr(config, "prior_attention_weight", 0.30)),
+            float(getattr(config, "prior_uncertainty_weight", 0.35)),
+            float(getattr(config, "prior_preference_weight", 0.35)),
+        ],
+        dtype=float,
+    )
+    weights = np.clip(weights, 0.0, None)
+    if float(weights.sum()) <= 1e-12:
+        weights = np.asarray([0.30, 0.35, 0.35], dtype=float)
+    weights = weights / float(weights.sum())
+
+    score = float(
+        weights[0] * attention_concentration
+        + weights[1] * low_uncertainty
+        + weights[2] * preference_clarity
+    )
+    score = float(np.clip(score, 0.0, 1.0))
+    threshold = float(getattr(config, "prior_certainty_threshold", 0.50))
+    group = "strong_prior" if score >= threshold else "weak_prior"
+    return score, group
 
 
 def _build_subject_progress_line(done: int, total: int, started_at: float) -> str:
@@ -98,7 +149,7 @@ def run_single_subject_simulation(
 
     rng = np.random.default_rng(int(config.random_seed) + subject_id)
 
-    attribute_profile = map_row_to_attribute_profile(row)
+    attribute_profile = map_row_to_attribute_profile(row, config=config)
 
     W0_h = build_initial_attention(attribute_profile)
     W_t_h = W0_h.copy()
@@ -106,6 +157,7 @@ def run_single_subject_simulation(
     M_t_h = M0_h.copy()
     P_t_h = build_initial_preference(attribute_profile, scenario_config)
     U_t_h = build_initial_uncertainty(attribute_profile, scenario_config)
+    prior_certainty_score, prior_group = compute_prior_certainty_score(W0_h, U_t_h, P_t_h, config)
 
     C = build_comparison_matrix(num_options)
     experiment_mode = str(getattr(config, "experiment_mode", "full_ai")).strip().lower()
@@ -186,6 +238,9 @@ def run_single_subject_simulation(
         step_state = {
             "subject_id": subject_id,
             "experiment_mode": experiment_mode,
+            "scenario_name": getattr(config, "scenario_name", ""),
+            "prior_certainty_score": prior_certainty_score,
+            "prior_group": prior_group,
             "round_t": round_t,
             "attribute_names": attribute_names,
             "option_names": option_names,
@@ -214,6 +269,9 @@ def run_single_subject_simulation(
             {
                 "subject_id": subject_id,
                 "experiment_mode": experiment_mode,
+                "scenario_name": getattr(config, "scenario_name", ""),
+                "prior_certainty_score": prior_certainty_score,
+                "prior_group": prior_group,
                 "round_t": round_t,
                 "attribute_names": attribute_names,
                 "option_names": option_names,
@@ -247,6 +305,9 @@ def run_single_subject_simulation(
     final_result = {
         "subject_id": subject_id,
         "experiment_mode": experiment_mode,
+        "scenario_name": getattr(config, "scenario_name", ""),
+        "prior_certainty_score": prior_certainty_score,
+        "prior_group": prior_group,
         "final_choice": option_names[final_choice_idx],
         "decision_round": int(final_round),
         "decision_reason": final_reason,
@@ -394,6 +455,8 @@ def run_all_subjects(
                         {
                             "subject_id": subject_id,
                             "experiment_mode": str(getattr(config, "experiment_mode", "full_ai")),
+                            "prior_certainty_score": np.nan,
+                            "prior_group": "unknown",
                             "final_choice": "ERROR",
                             "decision_round": 0,
                             "decision_reason": f"simulation_failed: {exc}",
@@ -443,6 +506,8 @@ def run_all_subjects(
                             {
                                 "subject_id": subject_id,
                                 "experiment_mode": str(getattr(config, "experiment_mode", "full_ai")),
+                                "prior_certainty_score": np.nan,
+                                "prior_group": "unknown",
                                 "final_choice": "ERROR",
                                 "decision_round": 0,
                                 "decision_reason": f"simulation_failed: {exc}",
@@ -525,6 +590,13 @@ def run_all_subjects(
         all_trajectory_logs,
         output_dir=output_dir,
     )
+    autonomy_metrics_path = save_autonomy_metrics(all_trajectory_logs, output_dir=output_dir)
+    path_dependence_metrics_path = save_path_dependence_metrics(
+        all_final_results,
+        all_trajectory_logs,
+        output_dir=output_dir,
+    )
+    mechanism_summary_paths = generate_mechanism_summary_tables(output_dir=output_dir)
 
     return {
         "final_results": all_final_results,
@@ -540,6 +612,9 @@ def run_all_subjects(
             "llm_audit_logs": llm_audit_path,
             "ablation_summary": ablation_path,
             "mechanism_metrics": mechanism_metrics_path,
+            "autonomy_metrics": autonomy_metrics_path,
+            "path_dependence_metrics": path_dependence_metrics_path,
+            **mechanism_summary_paths,
             **validation_paths,
             **viz_paths,
         },

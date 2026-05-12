@@ -17,7 +17,52 @@ def _safe_mean(values: list[float]) -> float:
     return float(np.nanmean(arr))
 
 
-def map_row_to_attribute_profile(row: pd.Series) -> np.ndarray:
+_THEORY_WEIGHTED_MAPPING: Dict[str, Dict[str, float]] = {
+    "health": {
+        "FRUITS_VEGGIES": 0.20,
+        "BMI_RANGE": 0.15,
+        "DAILY_STEPS": 0.25,
+        "SLEEP_HOURS": 0.25,
+        "WEEKLY_MEDITATION": 0.15,
+    },
+    "social": {
+        "CORE_CIRCLE": 0.30,
+        "SUPPORTING_OTHERS": 0.20,
+        "SOCIAL_NETWORK": 0.20,
+        "DONATION": 0.10,
+        "PLACES_VISITED": 0.20,
+    },
+    "achievement": {
+        "ACHIEVEMENT": 0.35,
+        "FLOW": 0.25,
+        "TODO_COMPLETED": 0.20,
+        "PERSONAL_AWARDS": 0.10,
+        "LIVE_VISION": 0.10,
+    },
+    "emotion": {
+        "DAILY_STRESS": 0.35,
+        "DAILY_SHOUTING": 0.20,
+        "LOST_VACATION": 0.15,
+        "TIME_FOR_PASSION": 0.30,
+    },
+}
+
+
+def _weighted_mean_from_row(row: pd.Series, weights: Dict[str, float]) -> float:
+    items = []
+    for col, weight in weights.items():
+        val = float(row.get(col, np.nan))
+        if not np.isnan(val):
+            items.append((val, float(weight)))
+    if not items:
+        return 0.5
+    denom = float(sum(w for _, w in items))
+    if denom <= 1e-12:
+        return 0.5
+    return float(sum(v * w for v, w in items) / denom)
+
+
+def map_row_to_attribute_profile(row: pd.Series, config=None) -> np.ndarray:
     """
     功能说明:
     将单个被试的问卷行映射为 5 维属性层向量。
@@ -30,15 +75,20 @@ def map_row_to_attribute_profile(row: pd.Series) -> np.ndarray:
 
     核心逻辑说明:
     - 按约定字段聚合到 health/social/achievement/emotion/resource。
+    - mapping_profile_version 只改变属性画像 operationalization，不改变 DFT 主机制。
     - emotion 中负向题目已在预处理阶段完成反向，因此可以直接平均。
     - resource 保持资源条件纯粹性，仅使用收入+年龄弱信号。
     """
+    version = str(getattr(config, "mapping_profile_version", "equal_weight")).strip().lower()
     result: Dict[str, float] = {}
 
     for attr in ["health", "social", "achievement", "emotion"]:
-        cols = ATTRIBUTE_MAPPING[attr]
-        values = [float(row.get(col, np.nan)) for col in cols]
-        result[attr] = np.clip(_safe_mean(values), 0.0, 1.0)
+        if version in {"theory_weighted", "resource_light"}:
+            result[attr] = np.clip(_weighted_mean_from_row(row, _THEORY_WEIGHTED_MAPPING[attr]), 0.0, 1.0)
+        else:
+            cols = ATTRIBUTE_MAPPING[attr]
+            values = [float(row.get(col, np.nan)) for col in cols]
+            result[attr] = np.clip(_safe_mean(values), 0.0, 1.0)
 
     income = float(row.get("SUFFICIENT_INCOME", np.nan))
     age_resource = float(row.get("AGE_RESOURCE", np.nan))
@@ -57,6 +107,12 @@ def map_row_to_attribute_profile(row: pd.Series) -> np.ndarray:
         weight_sum = float(sum(w for _, w in weighted_items))
         weighted_sum = float(sum(v * w for v, w in weighted_items))
         resource_score = weighted_sum / max(weight_sum, 1e-12)
+
+    resource_score = float(np.clip(resource_score, 0.0, 1.0))
+    if version == "resource_light":
+        # Resource-light robustness version: shrink resource toward neutral so
+        # downstream effects are not dominated by resource profile strength.
+        resource_score = 0.5 + 0.55 * (resource_score - 0.5)
 
     result["resource"] = np.clip(resource_score, 0.0, 1.0)
 

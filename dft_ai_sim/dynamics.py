@@ -102,17 +102,48 @@ def compute_local_uncertainty(
     - np.ndarray，shape 与 M_t1 相同，值域 [0,1]。
 
     核心逻辑说明:
-    - 人-AI差异越大，不确定性越高。
-    - AI置信度越低，不确定性越高。
-    - 评价历史波动越大，不确定性越高。
+    - legacy: 保留原工程逻辑，含弱 Q_t_ai 项。
+    - paper_aligned: 由评价分歧、历史波动、评价模糊度构成，不让 Q_t_ai 扩张为全局门控。
     """
     m_t1 = np.asarray(M_t1, dtype=float)
     m_ai = np.asarray(M_t_ai, dtype=float)
 
+    mode = str(getattr(params, "uncertainty_mode", "legacy")).strip().lower()
+    m_history = history.get("M_history", []) if history else []
+
+    if mode == "paper_aligned":
+        disagreement_term = np.abs(m_t1 - m_ai)
+        if len(m_history) >= 1:
+            m_prev = np.asarray(m_history[-1], dtype=float)
+            history_volatility = np.abs(m_t1 - m_prev)
+        else:
+            history_volatility = np.zeros_like(disagreement_term)
+        ambiguity_term = 1.0 - 2.0 * np.abs(m_t1 - 0.5)
+        ambiguity_term = np.clip(ambiguity_term, 0.0, 1.0)
+
+        weights = np.asarray(
+            [
+                float(getattr(params, "uncertainty_disagreement_weight", 0.45)),
+                float(getattr(params, "uncertainty_history_weight", 0.15)),
+                float(getattr(params, "uncertainty_ambiguity_weight", 0.25)),
+            ],
+            dtype=float,
+        )
+        weights = np.clip(weights, 0.0, None)
+        if float(weights.sum()) <= 1e-12:
+            weights = np.asarray([0.45, 0.15, 0.25], dtype=float)
+        weights = weights / float(weights.sum())
+
+        u_next = (
+            weights[0] * disagreement_term
+            + weights[1] * history_volatility
+            + weights[2] * ambiguity_term
+        )
+        return np.clip(u_next, 0.0, 1.0)
+
     diff_term = np.abs(m_t1 - m_ai)
     conf_term = (1.0 - float(Q_t_ai)) * np.ones_like(diff_term)
 
-    m_history = history.get("M_history", []) if history else []
     if len(m_history) >= 2:
         m_prev = np.asarray(m_history[-1], dtype=float)
         history_volatility = np.abs(m_t1 - m_prev)
@@ -125,6 +156,26 @@ def compute_local_uncertainty(
         + params.uncertainty_history_weight * history_volatility
     )
     return np.clip(u_next, 0.0, 1.0)
+
+
+def _compute_perceived_distance_matrix(M_t: np.ndarray, U_t: np.ndarray, params) -> np.ndarray:
+    """
+    Perceived distance proxy shared by feedback variants.
+    theta_h controls how strongly local uncertainty reshapes distance.
+    """
+    m = np.asarray(M_t, dtype=float)
+    u = np.asarray(U_t, dtype=float)
+    n_opt = m.shape[0]
+    distances = np.zeros((n_opt, n_opt), dtype=float)
+
+    for i in range(n_opt):
+        for j in range(n_opt):
+            if i == j:
+                continue
+            local_scale = 1.0 + float(params.theta_h) * (u[i] + u[j])
+            local_scale = np.clip(local_scale, 1e-8, None)
+            distances[i, j] = float(np.sqrt(np.sum(((m[i] - m[j]) ** 2) / local_scale)))
+    return distances
 
 
 def build_comparison_matrix(num_options: int) -> np.ndarray:
@@ -151,7 +202,7 @@ def build_comparison_matrix(num_options: int) -> np.ndarray:
     return c
 
 
-def build_feedback_matrix(M_t1: np.ndarray, U_t1: np.ndarray, params) -> np.ndarray:
+def build_feedback_matrix_engineering(M_t1: np.ndarray, U_t1: np.ndarray, params) -> np.ndarray:
     """
     功能说明:
     构建反馈矩阵 S_t_h。
@@ -171,24 +222,19 @@ def build_feedback_matrix(M_t1: np.ndarray, U_t1: np.ndarray, params) -> np.ndar
     - 该实现遵循论文的“距离->竞争”语义，不采用 similarity-normalized 结构。
     """
     m = np.asarray(M_t1, dtype=float)
-    u = np.asarray(U_t1, dtype=float)
     n_opt = m.shape[0]
 
     if n_opt <= 1:
         return np.ones((n_opt, n_opt), dtype=float)
 
+    distance_matrix = _compute_perceived_distance_matrix(M_t1, U_t1, params)
     competition = np.zeros((n_opt, n_opt), dtype=float)
 
     for i in range(n_opt):
         for j in range(n_opt):
             if i == j:
                 continue
-            # 原理论对应：先构造“感知距离”，再构造竞争关系。
-            # 数值保护：local_scale 下限避免除零。
-            local_scale = 1.0 + float(params.theta_h) * (u[i] + u[j])
-            local_scale = np.clip(local_scale, 1e-8, None)
-            distance = np.sqrt(np.sum(((m[i] - m[j]) ** 2) / local_scale))
-            competition[i, j] = 1.0 / (1.0 + distance)
+            competition[i, j] = 1.0 / (1.0 + distance_matrix[i, j])
 
     s = np.zeros((n_opt, n_opt), dtype=float)
     for i in range(n_opt):
@@ -207,6 +253,39 @@ def build_feedback_matrix(M_t1: np.ndarray, U_t1: np.ndarray, params) -> np.ndar
                 s[i, j] = -(1.0 - params.phi_h) * comp_norm[j]
 
     return s
+
+
+def build_feedback_matrix_paper(M_t: np.ndarray, U_t: np.ndarray, params) -> np.ndarray:
+    """
+    论文同构反馈矩阵:
+    s_ii = alpha_h
+    s_ij = -phi_h * exp(-delta_h * D_ij^2)
+    """
+    m = np.asarray(M_t, dtype=float)
+    n_opt = m.shape[0]
+    if n_opt <= 1:
+        return np.ones((n_opt, n_opt), dtype=float)
+
+    distance_matrix = _compute_perceived_distance_matrix(M_t, U_t, params)
+    s = np.zeros((n_opt, n_opt), dtype=float)
+    alpha = float(getattr(params, "alpha_h", getattr(params, "phi_h", 0.80)))
+    phi = float(getattr(params, "phi_h", 0.80))
+    delta = float(getattr(params, "delta_h", 3.0))
+
+    for i in range(n_opt):
+        s[i, i] = alpha
+        for j in range(n_opt):
+            if i != j:
+                s[i, j] = -phi * np.exp(-delta * distance_matrix[i, j] ** 2)
+    return s
+
+
+def build_feedback_matrix(M_t1: np.ndarray, U_t1: np.ndarray, params) -> np.ndarray:
+    """Dispatch feedback matrix construction by params.feedback_mode."""
+    mode = str(getattr(params, "feedback_mode", "engineering")).strip().lower()
+    if mode == "paper":
+        return build_feedback_matrix_paper(M_t1, U_t1, params)
+    return build_feedback_matrix_engineering(M_t1, U_t1, params)
 
 
 def compute_process_noise(U_t1: np.ndarray, params, rng: np.random.Generator) -> np.ndarray:

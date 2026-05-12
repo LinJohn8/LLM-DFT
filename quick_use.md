@@ -1,55 +1,71 @@
-# Quick Use Guide（快速上手）
+# Quick Use Guide（快速使用指南）
 
-本文件给你一条最短可复现实验路径：  
-从环境安装 -> 运行不同模式 -> 看不同输出 -> 做可视化 -> 做稳健性分析。
+本文档用于快速启动当前 LLM-DFT 项目：安装环境、运行不同实验、查看输出、启动可视化，以及使用二次对齐新增的 `paper feedback`、`paper_aligned uncertainty`、`high_conflict scenario` 和 `prior group` 分析。
 
 ---
 
 ## 1. 环境安装
 
-在项目根目录 `F:\AIWork\LLM_DFT` 执行：
+在项目根目录运行：
 
 ```powershell
+cd F:\AIWork\LLM_DFT
 uv venv .venv
 .\.venv\Scripts\python -m pip install -r requirements.txt
 ```
 
-可选：准备 `.env`
+如果只跑 `rule` 模式，不需要填写任何 API key。
+
+如果要跑 `llm` 模式，需要准备 `.env`：
 
 ```powershell
 Copy-Item .env.sample .env -Force
 ```
 
-如果只跑 `rule` 模式，不填 key 也能跑。  
-如果跑 `llm` 模式，需在 `.env` 填写至少一个 provider 的 key。
+然后在 `.env` 中填写 DeepSeek 或 MiniMax 的 key。
 
 ---
 
-## 2. 先跑一个最小可用实验（推荐）
+## 2. 运行前清理 Stop File
 
-先删除可能导致“提前停止”的 stop 文件：
+如果项目根目录存在 `.stop_run`，程序会提前进入“优雅停止”，只保存部分结果。
+
+运行前建议先执行：
 
 ```powershell
 Remove-Item -LiteralPath .stop_run -ErrorAction SilentlyContinue
 ```
 
-跑 10 个样本、rule 模式、完整 AI 路径：
+---
+
+## 3. 最小可运行实验
+
+推荐先跑 10 个样本测试（env中进行设置轮数）：
 
 ```powershell
 .\.venv\Scripts\python main.py --ai-mode rule --experiment-mode full_ai --max-subjects 10
 ```
 
-输出会生成到：
+跑 10 个样本测试，最大轮数5
+
+```powershell
+.\.venv\Scripts\python main.py --ai-mode rule --experiment-mode full_ai --max-subjects 10 --max-rounds 5
+```
+
+
+输出目录会自动生成：
 
 ```text
 outputs/outputN_rule/
 ```
 
+其中 `N` 会自动递增。
+
 ---
 
-## 3. 不同实验模式（机制拆分）
+## 4. 机制拆分实验
 
-这 4 个命令用于比较 AI 通过哪条路径影响决策：
+用于区分 AI 影响来自 attention、evaluation，还是两者共同作用。
 
 ```powershell
 .\.venv\Scripts\python main.py --ai-mode rule --experiment-mode human_only --max-subjects 10
@@ -58,22 +74,79 @@ outputs/outputN_rule/
 .\.venv\Scripts\python main.py --ai-mode rule --experiment-mode full_ai --max-subjects 10
 ```
 
-### 你会看到的结果差异（重点看）
-
-- `human_only`：`attention_shift` 和 `evaluation_revision` 通常更小（AI 不进入更新）。
-- `attention_only`：`attention_shift` 增大更明显。
-- `evaluation_only`：`evaluation_revision` 增大更明显。
-- `full_ai`：两条路径叠加，通常变化最完整。
-
-建议优先查看：
+建议重点比较：
 
 ```text
 analysis/mechanism_metrics.csv
 ```
 
+关键字段：
+
+```text
+attention_shift
+evaluation_revision
+preference_margin
+final_alignment_to_ai
+decision_stability
+```
+
 ---
 
-## 4. LLM 模式运行
+## 5. 二次对齐实验参数
+
+### 5.1 Paper Feedback Matrix
+
+默认稳定模式仍是：
+
+```powershell
+.\.venv\Scripts\python main.py --ai-mode rule --max-subjects 10 --max-rounds 5 --feedback-mode engineering
+```
+
+论文同构反馈矩阵：
+
+```powershell
+.\.venv\Scripts\python main.py --ai-mode rule --max-subjects 10 --max-rounds 5 --feedback-mode paper
+```
+
+### 5.2 Paper-Aligned Uncertainty
+
+默认稳定模式：
+
+```powershell
+.\.venv\Scripts\python main.py --ai-mode rule --max-subjects 10 --max-rounds 5 --uncertainty-mode legacy
+```
+
+收紧 `Q_t_ai` 作用边界的模式：
+
+```powershell
+.\.venv\Scripts\python main.py --ai-mode rule --max-subjects 10 --max-rounds 5 --uncertainty-mode paper_aligned
+```
+
+### 5.3 Paper Feedback + Paper-Aligned Uncertainty
+
+```powershell
+.\.venv\Scripts\python main.py --ai-mode rule --max-subjects 10 --max-rounds 5 --feedback-mode paper --uncertainty-mode paper_aligned
+```
+
+---
+
+## 6. High-Conflict Scenario
+
+用于观察方案更接近、更模糊、更难区分时，AI reference 是否更明显影响判断。
+
+```powershell
+.\.venv\Scripts\python main.py --ai-mode rule --max-subjects 10 --max-rounds 5 --scenario-name wellbeing_high_conflict
+```
+
+可与 paper 模式组合：
+
+```powershell
+.\.venv\Scripts\python main.py --ai-mode rule --max-subjects 10 --max-rounds 5 --scenario-name wellbeing_high_conflict --feedback-mode paper --uncertainty-mode paper_aligned
+```
+
+---
+
+## 7. LLM 模式
 
 填写 `.env` 后运行：
 
@@ -83,85 +156,170 @@ analysis/mechanism_metrics.csv
 
 当前 provider 选择策略：
 
-1. 有 `DEEPSEEK_API_KEY` 和 MiniMax key：用 DeepSeek  
-2. 只有 `DEEPSEEK_API_KEY`：用 DeepSeek  
-3. 只有 MiniMax key：用 MiniMax  
-4. 都没有：停止并提示需要 AI key
+```text
+有 DEEPSEEK_API_KEY -> 使用 DeepSeek
+没有 DeepSeek 但有 MiniMax key -> 使用 MiniMax
+都没有 -> 停止并提示需要 AI key
+```
+
+如果你想只跑 MiniMax，需要确保 `.env` 中 `DEEPSEEK_API_KEY` 为空。
 
 ---
 
-## 5. 可视化（看效果）
+## 8. 稳健性分析
 
-交互选择输出目录：
-
-```powershell
-.\.venv\Scripts\python vis_main.py
-```
-
-或直接指定某次运行：
-
-```powershell
-.\.venv\Scripts\python vis_main.py --run-folder output10_sensitivity-rule-full_ai
-```
-
-建议先看：
-
-1. `Subject View`：单样本轨迹  
-2. `Global View`：全体分布  
-
-重点图对应文件：
-
-- 偏好轨迹：`visualization_data/preference_trajectory.csv`
-- 注意力轨迹：`visualization_data/attention_trajectory.csv`
-- 置信度轨迹：`visualization_data/confidence_trace.csv`
-- 评价热力图数据：`visualization_data/evaluation_heatmap_long.csv`
-- 最终选择分布：`visualization_data/final_choice_distribution.csv`
-
----
-
-## 6. 稳健性分析（Sensitivity）
-
-执行单参数逐一扫描：
+单参数逐一扫描，不是自动调参。
 
 ```powershell
 .\.venv\Scripts\python sensitivity_main.py --ai-mode rule --experiment-mode full_ai --max-subjects 20
 ```
 
-输出：
+输出位置：
 
 ```text
 outputs/outputN_sensitivity-rule-full_ai/analysis/sensitivity/sensitivity_summary.csv
 ```
 
-这个文件用于看参数变化是否改变结论趋势，属于稳健性分析，不是自动调参。
+---
+
+## 9. 可视化启动
+
+交互选择某次运行：
+
+```powershell
+.\.venv\Scripts\python vis_main.py
+```
+
+直接指定某次运行：
+
+```powershell
+.\.venv\Scripts\python vis_main.py --run-folder output7_rule
+```
+
+指定样本：
+
+```powershell
+.\.venv\Scripts\python vis_main.py --run-folder output7_rule --subject-id 1
+```
 
 ---
 
-## 7. 核心结果看哪里
+## 10. 新版可视化看什么
 
-每次运行建议至少看这 4 个文件：
+### Subject View
 
-1. `final_results/final_results.csv`  
-2. `analysis/mechanism_metrics.csv`  
-3. `analysis/ablation_summary.csv`  
-4. `visualization_data/visualization_ready.csv`  
+用于看单个被试的完整机制路径：
 
-如果是 sensitivity 运行，再加：
+```text
+Preference Trajectory
+Attention Shift
+AI Confidence Trace
+Final Evaluation Heatmap
+Narrative Decision Path
+Mechanism Metrics
+```
 
-5. `analysis/sensitivity/sensitivity_summary.csv`
+其中 `Mechanism Metrics` 会展示：
+
+```text
+attention_shift
+evaluation_revision
+preference_margin
+final_alignment_to_ai
+prior_certainty_score
+```
+
+### Global View
+
+用于看整体样本分布：
+
+```text
+Final Choice Distribution
+Decision Round Distribution
+Average Attention Shift
+Rule vs LLM Comparison
+Mechanism Metrics by Prior Group
+Prior Group Distribution
+```
+
+新版可视化支持窗口自适应排版：
+
+```text
+宽屏：三列布局
+窄屏或小窗口：自动切换两列布局
+调整窗口大小时自动重排图表、色条和按钮
+```
 
 ---
 
-## 8. 常见问题
+## 11. 输出文件速查
 
-### Q1. 为什么有人 25 轮停止，有人 50 轮停止？
-因为停止规则是“达到阈值就提前停；否则到 max_rounds 才停”。
+每次普通仿真主要看：
 
-### Q2. 为什么运行中突然只保存了部分样本？
+```text
+final_results/final_results.csv
+trajectory_logs/trajectory_logs.csv
+trajectory_logs/trajectory_logs_long.csv
+ai_logs/ai_logs.csv
+analysis/mechanism_metrics.csv
+analysis/ablation_summary.csv
+validation/validation_summary.csv
+visualization_data/
+```
+
+二次对齐新增重点字段：
+
+```text
+prior_certainty_score
+prior_group
+feedback_mode
+uncertainty_mode
+```
+
+其中：
+
+```text
+prior_certainty_score / prior_group
+```
+
+会写入：
+
+```text
+final_results/final_results.csv
+trajectory_logs/trajectory_logs.csv
+trajectory_logs/trajectory_logs_long.csv
+analysis/mechanism_metrics.csv
+```
+
+---
+
+## 12. 常见问题
+
+### 为什么不同样本轮数不一样？
+
+因为停止规则是：
+
+```text
+达到 decision_threshold 就提前停止
+否则运行到 max_rounds
+```
+
+### 为什么只保存了部分样本？
+
 通常是触发了优雅停止：
-- 你按了 `Ctrl + C`
-- 或存在 `.stop_run` 文件
 
-### Q3. 可视化读某个输出报 `EmptyDataError`？
-该输出可能是中途中断且某些 CSV 为空。优先用完整跑完的 `outputN` 查看。
+```text
+按了 Ctrl+C
+或项目根目录存在 .stop_run
+```
+
+### 为什么 LLM 明明想跑 MiniMax，却显示 provider=deepseek？
+
+当前策略是 DeepSeek key 优先。
+
+如果 `.env` 中 `DEEPSEEK_API_KEY` 不为空，就会优先 DeepSeek。
+
+### 可视化报 EmptyDataError 怎么办？
+
+通常是读取了中途中断且 CSV 为空的输出目录。优先选择完整跑完的 `outputN`。
 

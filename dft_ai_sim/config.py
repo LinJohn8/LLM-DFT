@@ -104,6 +104,44 @@ SCENARIO_LIBRARY: Dict[str, Dict[str, object]] = {
             },
         ],
     },
+    "wellbeing_high_conflict": {
+        "attribute_names": ATTRIBUTE_NAMES,
+        "options": [
+            {
+                "name": "Option_A",
+                "description": "Achievement-resource leaning but emotionally costly",
+                "profile": {
+                    "health": 0.62,
+                    "social": 0.58,
+                    "achievement": 0.76,
+                    "emotion": 0.54,
+                    "resource": 0.74,
+                },
+            },
+            {
+                "name": "Option_B",
+                "description": "Balanced but less distinctive profile",
+                "profile": {
+                    "health": 0.66,
+                    "social": 0.64,
+                    "achievement": 0.65,
+                    "emotion": 0.65,
+                    "resource": 0.66,
+                },
+            },
+            {
+                "name": "Option_C",
+                "description": "Social-emotional leaning but resource constrained",
+                "profile": {
+                    "health": 0.64,
+                    "social": 0.75,
+                    "achievement": 0.56,
+                    "emotion": 0.76,
+                    "resource": 0.57,
+                },
+            },
+        ],
+    },
 }
 
 # One-parameter-at-a-time robustness scan grid (not for automatic optimization).
@@ -141,13 +179,31 @@ class SimulationConfig:
     phi_h: float = 0.80
     theta_h: float = 0.40
     noise_scale: float = 0.05
+    feedback_mode: str = "engineering"  # engineering | paper
+    uncertainty_mode: str = "legacy"  # legacy | paper_aligned
+    mapping_profile_version: str = "equal_weight"  # equal_weight | theory_weighted | resource_light
+    llm_generation_mode: str = "split_calls"  # split_calls | unified_call
+    ai_signal_stability_mode: str = "stable"  # stable | volatile
+    scenario_difficulty: str = "low_conflict"  # low_conflict | high_conflict
+    alpha_h: float = 0.80
+    delta_h: float = 3.0
 
     uncertainty_diff_weight: float = 0.55
     uncertainty_conf_weight: float = 0.20
     uncertainty_history_weight: float = 0.15
+    uncertainty_disagreement_weight: float = 0.45
+    uncertainty_ambiguity_weight: float = 0.25
+
+    prior_certainty_threshold: float = 0.50
+    prior_attention_weight: float = 0.30
+    prior_uncertainty_weight: float = 0.35
+    prior_preference_weight: float = 0.35
 
     ai_salience_round_decay: float = 0.85
     ai_confidence_temperature: float = 6.0
+    ai_volatile_salience_noise: float = 0.10
+    ai_volatile_evaluation_noise: float = 0.08
+    ai_volatile_confidence_noise: float = 0.08
 
     min_attention: float = 1e-8
     csv_encoding: str = "utf-8"
@@ -317,6 +373,39 @@ def load_config_from_env(config: SimulationConfig, env_file: str | Path = ".env"
     config.decision_threshold = _parse_float(
         os.getenv("DECISION_THRESHOLD"), config.decision_threshold
     )
+    config.feedback_mode = os.getenv("FEEDBACK_MODE", config.feedback_mode).strip().lower()
+    config.uncertainty_mode = os.getenv("UNCERTAINTY_MODE", config.uncertainty_mode).strip().lower()
+    config.mapping_profile_version = os.getenv(
+        "MAPPING_PROFILE_VERSION", config.mapping_profile_version
+    ).strip().lower()
+    config.llm_generation_mode = os.getenv("LLM_GENERATION_MODE", config.llm_generation_mode).strip().lower()
+    config.ai_signal_stability_mode = os.getenv(
+        "AI_SIGNAL_STABILITY_MODE", config.ai_signal_stability_mode
+    ).strip().lower()
+    config.scenario_difficulty = os.getenv("SCENARIO_DIFFICULTY", config.scenario_difficulty).strip().lower()
+    config.alpha_h = _parse_float(os.getenv("ALPHA_H"), config.alpha_h)
+    config.delta_h = _parse_float(os.getenv("DELTA_H"), config.delta_h)
+    config.uncertainty_disagreement_weight = _parse_float(
+        os.getenv("UNCERTAINTY_DISAGREEMENT_WEIGHT"), config.uncertainty_disagreement_weight
+    )
+    config.uncertainty_history_weight = _parse_float(
+        os.getenv("UNCERTAINTY_HISTORY_WEIGHT"), config.uncertainty_history_weight
+    )
+    config.uncertainty_ambiguity_weight = _parse_float(
+        os.getenv("UNCERTAINTY_AMBIGUITY_WEIGHT"), config.uncertainty_ambiguity_weight
+    )
+    config.prior_certainty_threshold = _parse_float(
+        os.getenv("PRIOR_CERTAINTY_THRESHOLD"), config.prior_certainty_threshold
+    )
+    config.ai_volatile_salience_noise = _parse_float(
+        os.getenv("AI_VOLATILE_SALIENCE_NOISE"), config.ai_volatile_salience_noise
+    )
+    config.ai_volatile_evaluation_noise = _parse_float(
+        os.getenv("AI_VOLATILE_EVALUATION_NOISE"), config.ai_volatile_evaluation_noise
+    )
+    config.ai_volatile_confidence_noise = _parse_float(
+        os.getenv("AI_VOLATILE_CONFIDENCE_NOISE"), config.ai_volatile_confidence_noise
+    )
     config.max_rounds = _parse_int(os.getenv("MAX_ROUNDS"), config.max_rounds)
     config.max_subjects = _parse_int(os.getenv("MAX_SUBJECTS"), config.max_subjects)
     config.num_workers = _parse_int(os.getenv("NUM_WORKERS"), config.num_workers)
@@ -334,6 +423,18 @@ def load_config_from_env(config: SimulationConfig, env_file: str | Path = ".env"
         config.llm_rate_limit_wait_sec = 0.0
     if config.experiment_mode not in {"human_only", "attention_only", "evaluation_only", "full_ai"}:
         config.experiment_mode = "full_ai"
+    if config.feedback_mode not in {"engineering", "paper"}:
+        config.feedback_mode = "engineering"
+    if config.uncertainty_mode not in {"legacy", "paper_aligned"}:
+        config.uncertainty_mode = "legacy"
+    if config.mapping_profile_version not in {"equal_weight", "theory_weighted", "resource_light"}:
+        config.mapping_profile_version = "equal_weight"
+    if config.llm_generation_mode not in {"split_calls", "unified_call"}:
+        config.llm_generation_mode = "split_calls"
+    if config.ai_signal_stability_mode not in {"stable", "volatile"}:
+        config.ai_signal_stability_mode = "stable"
+    if config.scenario_difficulty not in {"low_conflict", "high_conflict"}:
+        config.scenario_difficulty = "low_conflict"
 
     return config
 
@@ -385,6 +486,27 @@ def build_scenario_config(scenario_name: str = "wellbeing_default") -> Dict[str,
         raise ValueError(f"Unknown scenario_name='{key}'. Available: {available}")
     scenario = copy.deepcopy(SCENARIO_LIBRARY[key])
     return _validate_scenario_config(scenario)
+
+
+def resolve_scenario_name(scenario_name: str, scenario_difficulty: str = "low_conflict") -> str:
+    """
+    Resolve scenario name from explicit config plus difficulty shortcut.
+
+    This is an experiment-design helper only. It does not change the DFT
+    update equations; it selects which scenario profile enters initialization
+    and AI signal generation.
+    """
+    if scenario_name and scenario_name != "auto":
+        return scenario_name
+    difficulty = str(scenario_difficulty).strip().lower()
+    if difficulty == "high_conflict":
+        return "wellbeing_high_conflict"
+    return "wellbeing_default"
+
+
+def auto_generate_scenarios(scenario_difficulty: str = "low_conflict") -> Dict[str, object]:
+    """Return a validated built-in scenario for robustness/batch experiments."""
+    return build_scenario_config(resolve_scenario_name("auto", scenario_difficulty))
 
 
 def build_default_scenario_config(scenario_name: str = "wellbeing_default") -> Dict[str, object]:
