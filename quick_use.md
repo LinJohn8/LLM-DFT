@@ -151,8 +151,10 @@ decision_stability
 填写 `.env` 后运行：
 
 ```powershell
-.\.venv\Scripts\python main.py --ai-mode llm --experiment-mode full_ai --max-subjects 10
+.\.venv\Scripts\python main.py --ai-mode llm --experiment-mode full_ai --subject-start 1 --max-subjects 100
 ```
+
+后续分段运行时，只需把 `--subject-start` 改为 `101`、`201`、`301` ...（每次仍保持 `--max-subjects 100`）。
 
 当前 provider 选择策略：
 
@@ -322,4 +324,3 @@ analysis/mechanism_metrics.csv
 ### 可视化报 EmptyDataError 怎么办？
 
 通常是读取了中途中断且 CSV 为空的输出目录。优先选择完整跑完的 `outputN`。
-

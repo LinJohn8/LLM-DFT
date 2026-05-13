@@ -110,6 +110,12 @@ def main() -> None:
         help="Optional row limit for quick tests (0 or negative means ALL)",
     )
     parser.add_argument(
+        "--subject-start",
+        type=int,
+        default=1,
+        help="1-based start row for subject slicing (default: 1)",
+    )
+    parser.add_argument(
         "--max-rounds",
         type=int,
         default=None,
@@ -298,8 +304,20 @@ def main() -> None:
     raw_df = load_data(input_csv)
     processed_df = preprocess_data(raw_df)
 
+    subject_start = max(1, int(args.subject_start))
+    start_idx = subject_start - 1
+    total_subjects = len(processed_df)
+    if start_idx >= total_subjects:
+        raise SystemExit(
+            f"--subject-start={subject_start} is out of range. Total available subjects: {total_subjects}."
+        )
+
     if config.max_subjects > 0:
-        processed_df = processed_df.head(config.max_subjects).copy()
+        end_idx = start_idx + config.max_subjects
+        processed_df = processed_df.iloc[start_idx:end_idx].copy()
+    else:
+        end_idx = total_subjects
+        processed_df = processed_df.iloc[start_idx:].copy()
 
     result_bundle = run_all_subjects(
         df=processed_df,
@@ -314,6 +332,7 @@ def main() -> None:
 
     print("Simulation completed.")
     print(f"Subjects processed: {len(processed_df)}")
+    print(f"Subject slice (1-based): {subject_start}..{start_idx + len(processed_df)}")
     print(f"Scenario: {config.scenario_name}")
     print(f"AI mode: {config.ai_mode}")
     print(f"Experiment mode: {config.experiment_mode}")
