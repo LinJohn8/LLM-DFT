@@ -1,0 +1,42 @@
+[
+  {
+    "folder": "outputs/engineer-way/output2_llm-deepseek-low_conflict-human_only-engineer",
+    "scenario_group": "low_conflict",
+    "experiment_mode": "human_only"
+  },
+  {
+    "folder": "outputs/engineer-way/output3_llm-deepseek-low_conflict-attention_only-engineer",
+    "scenario_group": "low_conflict",
+    "experiment_mode": "attention_only"
+  },
+  {
+    "folder": "outputs/engineer-way/output4_llm-deepseek-low_conflict-evaluation_only-engineer",
+    "scenario_group": "low_conflict",
+    "experiment_mode": "evaluation_only"
+  },
+  {
+    "folder": "outputs/engineer-way/output5_llm-deepseek-low_conflict-full_ai-engineer",
+    "scenario_group": "low_conflict",
+    "experiment_mode": "full_ai"
+  },
+  {
+    "folder": "outputs/engineer-way/output6_llm-deepseek-high_conflict-human_only-engineer",
+    "scenario_group": "high_conflict",
+    "experiment_mode": "human_only"
+  },
+  {
+    "folder": "outputs/engineer-way/output7_llm-deepseek-high_conflict-attention_only-engineer",
+    "scenario_group": "high_conflict",
+    "experiment_mode": "attention_only"
+  },
+  {
+    "folder": "outputs/engineer-way/output8_llm-deepseek-high_conflict-evaluation_only-engineer",
+    "scenario_group": "high_conflict",
+    "experiment_mode": "evaluation_only"
+  },
+  {
+    "folder": "outputs/engineer-way/output9_llm-deepseek-high_conflict-full_ai-engineer",
+    "scenario_group": "high_conflict",
+    "experiment_mode": "full_ai"
+  }
+]
