@@ -261,8 +261,12 @@ def _bar_with_ci(
             yerr=es,
             capsize=3,
             color=colors[i % len(colors)],
-            alpha=0.9,
+            alpha=1.0,
+            edgecolor=colors[i % len(colors)],
+            linewidth=0.4,
+            antialiased=False,
             label=h,
+            error_kw={"elinewidth": 1.0, "capthick": 1.0},
         )
     ax.set_xticks(x)
     ax.set_xticklabels(x_order, rotation=30, ha="right")
@@ -1202,27 +1206,49 @@ def _figure6(
     meta["decision_round"] = pd.to_numeric(meta["decision_round"], errors="coerce")
     t = traj_all.merge(meta, on=["subject_id", "scenario_group", "experiment_mode"], how="left")
 
-    # 6A selected subject grid by cell median decision_round
+    # 6A selected subject grid with row-anchor subject:
+    # keep same subject for each (scenario_group, prior_group_fixed) across all modes.
     select_rows = []
     for s in SCENARIO_ORDER:
-        for m in MODE_ORDER:
-            for p in PRIOR_ORDER:
-                d = meta[(meta["scenario_group"] == s) & (meta["experiment_mode"] == m) & (meta["prior_group_fixed"] == p)].copy()
-                d = d.dropna(subset=["decision_round"]).copy()
-                if d.empty:
+        for p in PRIOR_ORDER:
+            d_row = meta[(meta["scenario_group"] == s) & (meta["prior_group_fixed"] == p)].copy()
+            d_row = d_row.dropna(subset=["decision_round"]).copy()
+            if d_row.empty:
+                continue
+
+            piv = d_row.pivot_table(index="subject_id", columns="experiment_mode", values="decision_round", aggfunc="mean")
+            piv = piv.reindex(columns=MODE_ORDER)
+            piv_complete = piv.dropna(subset=MODE_ORDER, how="any")
+            if not piv_complete.empty:
+                med_vec = piv_complete.median(axis=0)
+                dist = (piv_complete - med_vec).abs().sum(axis=1)
+                sid = int(dist.sort_values(kind="stable").index[0])
+                reason = "row_anchor_cross_mode_closest_to_modewise_medians"
+            else:
+                # fallback: if complete cross-mode subject is absent
+                d_h = d_row[d_row["experiment_mode"] == "human_only"][["subject_id", "decision_round"]].dropna().copy()
+                if d_h.empty:
                     continue
-                med = float(d["decision_round"].median())
-                d["dist"] = (d["decision_round"] - med).abs()
-                pick = d.sort_values(["dist", "subject_id"]).iloc[0]
+                med_h = float(d_h["decision_round"].median())
+                d_h["dist"] = (d_h["decision_round"] - med_h).abs()
+                sid = int(d_h.sort_values(["dist", "subject_id"]).iloc[0]["subject_id"])
+                med_vec = pd.Series({m: np.nan for m in MODE_ORDER})
+                reason = "row_anchor_human_only_median_fallback"
+
+            for m in MODE_ORDER:
+                d_cell = d_row[(d_row["subject_id"] == sid) & (d_row["experiment_mode"] == m)][["decision_round"]]
+                subj_dr = float(d_cell["decision_round"].iloc[0]) if not d_cell.empty else np.nan
+                cell_med = float(med_vec[m]) if m in med_vec.index and np.isfinite(med_vec[m]) else np.nan
                 select_rows.append(
                     {
                         "scenario_group": s,
                         "experiment_mode": m,
                         "prior_group_fixed": p,
-                        "subject_id": int(pick["subject_id"]),
-                        "selection_reason": "closest_to_cell_median_decision_round",
-                        "cell_median_decision_round": med,
-                        "subject_decision_round": float(pick["decision_round"]),
+                        "subject_id": sid,
+                        "selection_scope": f"{s} x {p}",
+                        "selection_reason": reason,
+                        "cell_median_decision_round": cell_med,
+                        "subject_decision_round": subj_dr,
                     }
                 )
     selected = pd.DataFrame(select_rows)
@@ -1292,12 +1318,18 @@ def _figure6(
     # selected_subject_grid report
     if not selected.empty:
         lines = ["# Selected Trajectory Subjects", ""]
-        for _, r in selected.sort_values(["scenario_group", "prior_group_fixed", "experiment_mode"]).iterrows():
-            lines.append(f"- cell: {r['scenario_group']} x {r['experiment_mode']} x {r['prior_group_fixed']}")
-            lines.append(f"  subject_id: {int(r['subject_id'])}")
-            lines.append(f"  reason: {r['selection_reason']}")
-            lines.append(f"  cell_median_decision_round: {float(r['cell_median_decision_round']):.4f}")
-            lines.append(f"  subject_decision_round: {float(r['subject_decision_round']):.4f}")
+        for (s, p), grp in selected.groupby(["scenario_group", "prior_group_fixed"], dropna=False):
+            sid_vals = grp["subject_id"].dropna().astype(int).unique().tolist()
+            sid_text = str(sid_vals[0]) if sid_vals else "NA"
+            lines.append(f"- row_anchor: {s} x {p}")
+            lines.append(f"  subject_id(shared_across_modes): {sid_text}")
+            lines.append(f"  reason: {grp['selection_reason'].iloc[0]}")
+            for _, r in grp.sort_values("experiment_mode").iterrows():
+                cm = r["cell_median_decision_round"]
+                sd = r["subject_decision_round"]
+                cm_txt = f"{float(cm):.4f}" if np.isfinite(cm) else "NA"
+                sd_txt = f"{float(sd):.4f}" if np.isfinite(sd) else "NA"
+                lines.append(f"  mode={r['experiment_mode']}: median={cm_txt}, subject={sd_txt}")
         (dirs["report"] / "selected_trajectory_subjects.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # 6B average preference trajectory
