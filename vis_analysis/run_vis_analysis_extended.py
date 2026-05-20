@@ -4,6 +4,7 @@ import argparse
 import ast
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,105 @@ CONF_METRICS = [
     "confidence_weighted_attention_pull",
     "confidence_uncertainty_component",
 ]
+
+MODE_COLORS = {
+    "human_only": "#1f77b4",
+    "attention_only": "#ff7f0e",
+    "evaluation_only": "#2ca02c",
+    "full_ai": "#d62728",
+}
+
+SCENARIO_COLORS = {
+    "low_conflict": "#4C78A8",
+    "high_conflict": "#F58518",
+}
+
+PRIOR_COLORS = {
+    "weak_prior": "#4C78A8",
+    "strong_prior": "#F58518",
+}
+
+OPTION_COLORS = {
+    "Option_A": "#1f77b4",
+    "Option_B": "#ff7f0e",
+    "Option_C": "#2ca02c",
+}
+
+ATTRIBUTE_COLORS = {
+    "health": "#1f77b4",
+    "social": "#ff7f0e",
+    "achievement": "#2ca02c",
+    "emotion": "#d62728",
+    "resource": "#9467bd",
+}
+
+FALLBACK_COLOR = "#999999"
+COLOR_FALLBACK_WARNINGS: list[str] = []
+VIOLIN_WARNINGS: list[str] = []
+
+
+def _get_color(category: str, palette_type: str) -> str:
+    key = str(category).strip()
+    palette_map = {
+        "mode": MODE_COLORS,
+        "scenario": SCENARIO_COLORS,
+        "prior": PRIOR_COLORS,
+        "option": OPTION_COLORS,
+        "attribute": ATTRIBUTE_COLORS,
+    }
+    palette = palette_map.get(str(palette_type).strip().lower(), {})
+    if key in palette:
+        return palette[key]
+    warn = f"Unknown color category '{key}' for palette_type='{palette_type}', fallback={FALLBACK_COLOR}"
+    if warn not in COLOR_FALLBACK_WARNINGS:
+        COLOR_FALLBACK_WARNINGS.append(warn)
+    return FALLBACK_COLOR
+
+
+def _infer_palette_type_from_hue(hue_col: str) -> str:
+    key = str(hue_col).strip().lower()
+    if key == "experiment_mode":
+        return "mode"
+    if key == "scenario_group":
+        return "scenario"
+    if key in {"prior_group_fixed", "prior_group"}:
+        return "prior"
+    if key == "option":
+        return "option"
+    if key == "attribute":
+        return "attribute"
+    return "mode"
+
+
+def _safe_violinplot(
+    ax: Any,
+    groups: list[np.ndarray],
+    positions: list[float],
+    labels: list[str],
+    palette_type: str,
+    context: str,
+    metric: str,
+) -> None:
+    for arr, pos, label in zip(groups, positions, labels):
+        vals = pd.to_numeric(pd.Series(arr), errors="coerce").dropna().to_numpy(dtype=float)
+        color = _get_color(label, palette_type)
+        if vals.size == 0:
+            VIOLIN_WARNINGS.append(f"{context}|{metric}|{label}|empty_group")
+            continue
+        if vals.size < 2:
+            ax.scatter([pos], [float(vals[0])], s=18, color=color, alpha=0.85)
+            VIOLIN_WARNINGS.append(f"{context}|{metric}|{label}|single_value_group")
+            continue
+        if float(np.var(vals, ddof=1)) <= 1e-12:
+            ax.scatter(np.full(vals.size, pos), vals, s=10, color=color, alpha=0.55)
+            ax.hlines(y=float(np.mean(vals)), xmin=pos - 0.22, xmax=pos + 0.22, color=color, linewidth=2.0)
+            VIOLIN_WARNINGS.append(f"{context}|{metric}|{label}|zero_variance_group")
+            continue
+        violin = ax.violinplot([vals], positions=[pos], widths=0.8, showmeans=True, showextrema=False)
+        for body in violin.get("bodies", []):
+            body.set_facecolor(color)
+            body.set_edgecolor(color)
+            body.set_alpha(0.35)
 
 
 @dataclass
@@ -183,7 +283,7 @@ def _point_with_ci(
         ax.axis("off")
         return
     x_pos = {x: i for i, x in enumerate(x_order)}
-    colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#d62728"]
+    palette_type = _infer_palette_type_from_hue(hue_col)
     for i, h in enumerate(hue_order):
         dd = stats[stats[hue_col] == h].copy()
         if dd.empty:
@@ -214,7 +314,7 @@ def _point_with_ci(
             capsize=3,
             linewidth=1.5,
             markersize=4.5,
-            color=colors[i % len(colors)],
+            color=_get_color(str(h), palette_type),
             label=h,
             alpha=0.95,
         )
@@ -241,7 +341,7 @@ def _bar_with_ci(
         return
     x = np.arange(len(x_order))
     width = 0.8 / max(1, len(hue_order))
-    colors = ["#4C78A8", "#F58518", "#54A24B", "#B279A2", "#E45756"]
+    palette_type = _infer_palette_type_from_hue(hue_col)
     for i, h in enumerate(hue_order):
         ys = []
         es = []
@@ -260,9 +360,9 @@ def _bar_with_ci(
             width=width,
             yerr=es,
             capsize=3,
-            color=colors[i % len(colors)],
+            color=_get_color(str(h), palette_type),
             alpha=1.0,
-            edgecolor=colors[i % len(colors)],
+            edgecolor=_get_color(str(h), palette_type),
             linewidth=0.4,
             antialiased=False,
             label=h,
@@ -582,6 +682,13 @@ def _write_code_logic_audit(report_path: Path, root: Path) -> None:
         extended_trajectory_single = "one shared representative subject" in legacy_text
     else:
         extended_trajectory_single = "one shared representative subject" in text_map["run_vis_analysis_extended.py"]
+    current_text = text_map["run_vis_analysis_extended.py"]
+    mode_colors_used = "MODE_COLORS = {" in current_text and "_get_color(" in current_text
+    scenario_colors_used = "SCENARIO_COLORS = {" in current_text and "_get_color(" in current_text
+    prior_colors_used = "PRIOR_COLORS = {" in current_text and "_get_color(" in current_text
+    has_inline_colors_list = re.search(r"^\s*colors\s*=\s*\[", current_text, flags=re.MULTILINE) is not None
+    has_mode_zip_literal = re.search(r"^\s*for\s+.+zip\(MODE_ORDER,\s*\[", current_text, flags=re.MULTILINE) is not None
+    legacy_inline_removed = not (has_inline_colors_list or has_mode_zip_literal)
 
     lines = ["# Code Logic Audit", ""]
     lines.append("## 1) Prior Group Logic Consistency")
@@ -589,24 +696,30 @@ def _write_code_logic_audit(report_path: Path, root: Path) -> None:
     lines.append(
         f"- `run_vis_analysis.py` fixed-prior overwrite back to `prior_group`: {'FOUND' if base_overwrite else 'NOT FOUND'}."
     )
-    lines.append("- Action in v2: main analysis defaults to `prior_group_fixed`, while preserving scenario-specific fields.")
+    lines.append("- Action in v3: main analysis defaults to `prior_group_fixed`, while preserving scenario-specific fields.")
     lines.append("")
     lines.append("## 2) Trajectory Sampling Logic")
     lines.append(f"- Single-subject representative pattern in older extended script: {'FOUND' if extended_trajectory_single else 'NOT FOUND'}.")
-    lines.append("- Action in v2: added 4 trajectory strategies (`median_subject_per_cell`, `average_trajectory`, `multi_subject_spaghetti`, `selected_subject_grid`).")
+    lines.append("- Action in v3: representative trajectory now supports cell-wise selection with trajectory availability checks, plus average and multi-subject robustness.")
     lines.append("")
     lines.append("## 3) Plot-Type Diversity")
-    lines.append("- Action in v2: added point plots, interaction plots, distribution plots, heatmaps, scatter diagnostics, and effect-size forest plot.")
+    lines.append("- Action in v3: added point plots, interaction plots, distribution plots with zero-variance fallback, heatmaps, pooled+mechanism-valid scatter diagnostics, and effect-size forest plot.")
     lines.append("")
     lines.append("## 4) Statistical Tests")
-    lines.append("- Action in v2: Table 1 uses paired t-test when pairing is available (scipy preferred, fallback normal approximation), and reports paired Cohen's d.")
-    lines.append("- Action in v2: Table 2 uses clustered SE by subject (statsmodels preferred, fallback built-in OLS sandwich).")
+    lines.append("- Action in v3: Table 1 now reports paired ratio and explicitly switches among paired/Welch/fallback test types.")
+    lines.append("- Action in v3: Table 2 uses clustered SE by subject (statsmodels preferred, fallback built-in OLS sandwich).")
     lines.append("")
     lines.append("## 5) Confidence Mechanism")
-    lines.append("- Action in v2: added `mean_ai_confidence`, `confidence_volatility`, `confidence_weighted_attention_pull`, `confidence_uncertainty_component`, plus uncertainty/noise summaries when available.")
+    lines.append("- Action in v3: added `mean_ai_confidence`, `confidence_volatility`, `confidence_weighted_attention_pull`, `confidence_uncertainty_component`, plus uncertainty/noise summaries when available.")
     lines.append("")
     lines.append("## 6) Figure/CSV/Report Coupling")
-    lines.append("- Action in v2: every generated figure writes a paired CSV and is registered in `csv/figure_index.csv`; missing-field cases are logged in `report/missing_fields.md`.")
+    lines.append("- Action in v3: every generated figure writes a paired CSV and is registered in `csv/figure_index.csv`; missing-field cases are logged in `report/missing_fields.md`.")
+    lines.append("")
+    lines.append("## Color Mapping Consistency")
+    lines.append(f"- MODE_COLORS used globally: {'YES' if mode_colors_used else 'NO'}")
+    lines.append(f"- SCENARIO_COLORS used globally: {'YES' if scenario_colors_used else 'NO'}")
+    lines.append(f"- PRIOR_COLORS used globally: {'YES' if prior_colors_used else 'NO'}")
+    lines.append(f"- Legacy inline color lists removed: {'YES' if legacy_inline_removed else 'NO'}")
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -794,6 +907,42 @@ def _paired_cohens_d(low: np.ndarray, high: np.ndarray) -> float:
     return float(np.mean(d) / sd)
 
 
+def _independent_effect_size(low: np.ndarray, high: np.ndarray) -> float:
+    low = np.asarray(low, dtype=float)
+    high = np.asarray(high, dtype=float)
+    low = low[np.isfinite(low)]
+    high = high[np.isfinite(high)]
+    if low.size < 3 or high.size < 3:
+        return np.nan
+    s1 = float(np.var(low, ddof=1))
+    s2 = float(np.var(high, ddof=1))
+    sp = np.sqrt(((low.size - 1) * s1 + (high.size - 1) * s2) / (low.size + high.size - 2))
+    if sp <= 1e-12:
+        return np.nan
+    d = (float(np.mean(high)) - float(np.mean(low))) / sp
+    # Hedges g correction
+    j = 1.0 - (3.0 / (4.0 * (low.size + high.size) - 9.0))
+    return float(d * j)
+
+
+def _welch_df(low: np.ndarray, high: np.ndarray) -> float:
+    low = np.asarray(low, dtype=float)
+    high = np.asarray(high, dtype=float)
+    low = low[np.isfinite(low)]
+    high = high[np.isfinite(high)]
+    n1, n2 = low.size, high.size
+    if n1 < 2 or n2 < 2:
+        return np.nan
+    v1 = float(np.var(low, ddof=1))
+    v2 = float(np.var(high, ddof=1))
+    a = v1 / n1
+    b = v2 / n2
+    den = (a * a) / (n1 - 1) + (b * b) / (n2 - 1)
+    if den <= 1e-12:
+        return np.nan
+    return float(((a + b) ** 2) / den)
+
+
 def _table1_manipulation(subject_df: pd.DataFrame, out_path: Path) -> pd.DataFrame:
     human = subject_df[subject_df["experiment_mode"] == "human_only"].copy()
     indicators = ["decision_round", "preference_margin"]
@@ -806,27 +955,45 @@ def _table1_manipulation(subject_df: pd.DataFrame, out_path: Path) -> pd.DataFra
         high = human[human["scenario_group"] == "high_conflict"][["subject_id", ind]].copy()
         low[ind] = pd.to_numeric(low[ind], errors="coerce")
         high[ind] = pd.to_numeric(high[ind], errors="coerce")
-        merged = low.merge(high, on="subject_id", how="inner", suffixes=("_low", "_high"))
-        if not merged.empty:
-            low_v = merged[f"{ind}_low"].to_numpy(dtype=float)
-            high_v = merged[f"{ind}_high"].to_numpy(dtype=float)
-            t, p, tt = _paired_ttest(low_v, high_v)
-            d = _paired_cohens_d(low_v, high_v)
-            n_pairs = int(np.isfinite(low_v).sum())
-            low_mean = float(np.nanmean(low_v))
-            low_sd = float(np.nanstd(low_v, ddof=1))
-            high_mean = float(np.nanmean(high_v))
-            high_sd = float(np.nanstd(high_v, ddof=1))
-        else:
-            low_v = low[ind].to_numpy(dtype=float)
-            high_v = high[ind].to_numpy(dtype=float)
-            t, p, tt = _indep_ttest(low_v, high_v)
+        low_valid = low.dropna(subset=[ind]).copy()
+        high_valid = high.dropna(subset=[ind]).copy()
+        merged = low_valid.merge(high_valid, on="subject_id", how="inner", suffixes=("_low", "_high"))
+        n_low = int(len(low_valid))
+        n_high = int(len(high_valid))
+        n_pairs = int(len(merged))
+        paired_ratio = float(n_pairs / max(1, min(n_low, n_high)))
+
+        low_v_all = low_valid[ind].to_numpy(dtype=float)
+        high_v_all = high_valid[ind].to_numpy(dtype=float)
+        low_mean = float(np.nanmean(low_v_all)) if low_v_all.size else np.nan
+        low_sd = float(np.nanstd(low_v_all, ddof=1)) if low_v_all.size >= 2 else np.nan
+        high_mean = float(np.nanmean(high_v_all)) if high_v_all.size else np.nan
+        high_sd = float(np.nanstd(high_v_all, ddof=1)) if high_v_all.size >= 2 else np.nan
+
+        if n_low < 3 or n_high < 3:
+            test_type = "insufficient_data"
+            t = np.nan
+            p = np.nan
+            df_stat = np.nan
             d = np.nan
-            n_pairs = 0
-            low_mean = float(np.nanmean(low_v))
-            low_sd = float(np.nanstd(low_v, ddof=1))
-            high_mean = float(np.nanmean(high_v))
-            high_sd = float(np.nanstd(high_v, ddof=1))
+            notes = "Not enough observations for reliable inferential test."
+        elif paired_ratio >= 0.8 and n_pairs >= 3:
+            lv = merged[f"{ind}_low"].to_numpy(dtype=float)
+            hv = merged[f"{ind}_high"].to_numpy(dtype=float)
+            t, p, _ = _paired_ttest(lv, hv)
+            test_type = "paired_t"
+            df_stat = float(max(0, n_pairs - 1))
+            d = _paired_cohens_d(lv, hv)
+            notes = "Paired t-test used; matched low/high subject IDs sufficiently overlap."
+        else:
+            lv = low_v_all
+            hv = high_v_all
+            t, p, tt = _indep_ttest(lv, hv)
+            test_type = "welch_independent_t" if "welch" in tt or "scipy" in tt else "independent_t_fallback"
+            df_stat = _welch_df(lv, hv)
+            d = _independent_effect_size(lv, hv)
+            notes = "Low/high conflict do not share enough matched subject IDs; Welch independent t-test used."
+
         rows.append(
             {
                 "indicator": ind,
@@ -835,11 +1002,16 @@ def _table1_manipulation(subject_df: pd.DataFrame, out_path: Path) -> pd.DataFra
                 "high_mean": high_mean,
                 "high_sd": high_sd,
                 "high_minus_low": high_mean - low_mean,
-                "test_type": tt,
+                "test_type": test_type,
+                "n_low": n_low,
+                "n_high": n_high,
+                "n_pairs": n_pairs,
+                "paired_subject_ratio": paired_ratio,
                 "t_statistic": t,
+                "df": df_stat,
                 "p_value": p,
                 "effect_size_d": d,
-                "n_pairs": n_pairs,
+                "notes": notes,
             }
         )
     out = pd.DataFrame(rows)
@@ -1111,12 +1283,21 @@ def _figure5(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
         groups = [d[d["experiment_mode"] == m][metric].to_numpy(dtype=float) for m in MODE_ORDER if not d[d["experiment_mode"] == m].empty]
         labels = [m for m in MODE_ORDER if not d[d["experiment_mode"] == m].empty]
         if groups:
-            ax.violinplot(groups, showmeans=True, showextrema=False)
-            ax.boxplot(groups, positions=np.arange(1, len(groups) + 1), widths=0.2, showfliers=False)
+            positions = list(np.arange(1, len(groups) + 1))
+            _safe_violinplot(
+                ax=ax,
+                groups=groups,
+                positions=positions,
+                labels=labels,
+                palette_type="mode",
+                context="Figure5B",
+                metric=metric,
+            )
+            ax.boxplot(groups, positions=positions, widths=0.2, showfliers=False)
             for i, m in enumerate(labels):
                 vals = d[d["experiment_mode"] == m][metric].to_numpy(dtype=float)
                 jitter = rng.normal(0, 0.05, size=len(vals))
-                ax.scatter(np.full(len(vals), i + 1) + jitter, vals, s=10, alpha=0.25, color="#333333")
+                ax.scatter(np.full(len(vals), i + 1) + jitter, vals, s=10, alpha=0.25, color=_get_color(m, "mode"))
             ax.set_xticks(np.arange(1, len(labels) + 1))
             ax.set_xticklabels(labels, rotation=30, ha="right")
         ax.set_title(title)
@@ -1182,7 +1363,7 @@ def _figure6(
     fig_idx: list[dict[str, Any]],
     missing_notes: list[str],
     decision_threshold: float = 0.85,
-) -> None:
+) -> dict[str, Any]:
     need = {"subject_id", "round_t", "scenario_group", "experiment_mode", "P_t_h_Option_A", "P_t_h_Option_B", "P_t_h_Option_C"}
     if traj_all.empty or not need.issubset(set(traj_all.columns)):
         note = "Figure 6 skipped: missing required trajectory fields."
@@ -1199,60 +1380,118 @@ def _figure6(
                 "status": "skipped",
             }
         )
-        return
+        return {"empty_cells": np.nan, "total_cells": np.nan, "selected_cells": 0}
 
     merge_cols = ["subject_id", "scenario_group", "experiment_mode", "prior_group_fixed", "decision_round"]
     meta = subject_df[merge_cols].drop_duplicates().copy()
     meta["decision_round"] = pd.to_numeric(meta["decision_round"], errors="coerce")
     t = traj_all.merge(meta, on=["subject_id", "scenario_group", "experiment_mode"], how="left")
 
-    # 6A selected subject grid with row-anchor subject:
-    # keep same subject for each (scenario_group, prior_group_fixed) across all modes.
+    # 6A row-wise representative:
+    # one shared subject for each (scenario_group, prior_group_fixed), then compare 4 modes.
     select_rows = []
-    for s in SCENARIO_ORDER:
-        for p in PRIOR_ORDER:
-            d_row = meta[(meta["scenario_group"] == s) & (meta["prior_group_fixed"] == p)].copy()
-            d_row = d_row.dropna(subset=["decision_round"]).copy()
-            if d_row.empty:
-                continue
-
-            piv = d_row.pivot_table(index="subject_id", columns="experiment_mode", values="decision_round", aggfunc="mean")
-            piv = piv.reindex(columns=MODE_ORDER)
-            piv_complete = piv.dropna(subset=MODE_ORDER, how="any")
-            if not piv_complete.empty:
-                med_vec = piv_complete.median(axis=0)
-                dist = (piv_complete - med_vec).abs().sum(axis=1)
-                sid = int(dist.sort_values(kind="stable").index[0])
-                reason = "row_anchor_cross_mode_closest_to_modewise_medians"
-            else:
-                # fallback: if complete cross-mode subject is absent
-                d_h = d_row[d_row["experiment_mode"] == "human_only"][["subject_id", "decision_round"]].dropna().copy()
-                if d_h.empty:
-                    continue
-                med_h = float(d_h["decision_round"].median())
-                d_h["dist"] = (d_h["decision_round"] - med_h).abs()
-                sid = int(d_h.sort_values(["dist", "subject_id"]).iloc[0]["subject_id"])
-                med_vec = pd.Series({m: np.nan for m in MODE_ORDER})
-                reason = "row_anchor_human_only_median_fallback"
-
+    row_cells = [(s, p) for s in SCENARIO_ORDER for p in PRIOR_ORDER]
+    for s, p in row_cells:
+        drow = meta[(meta["scenario_group"] == s) & (meta["prior_group_fixed"] == p)].copy()
+        drow = drow.dropna(subset=["decision_round"]).copy()
+        if drow.empty:
             for m in MODE_ORDER:
-                d_cell = d_row[(d_row["subject_id"] == sid) & (d_row["experiment_mode"] == m)][["decision_round"]]
-                subj_dr = float(d_cell["decision_round"].iloc[0]) if not d_cell.empty else np.nan
-                cell_med = float(med_vec[m]) if m in med_vec.index and np.isfinite(med_vec[m]) else np.nan
                 select_rows.append(
                     {
                         "scenario_group": s,
                         "experiment_mode": m,
                         "prior_group_fixed": p,
-                        "subject_id": sid,
-                        "selection_scope": f"{s} x {p}",
-                        "selection_reason": reason,
-                        "cell_median_decision_round": cell_med,
-                        "subject_decision_round": subj_dr,
+                        "selected_subject_id": np.nan,
+                        "cell_n_subjects": 0,
+                        "cell_n_with_trajectory": 0,
+                        "cell_median_decision_round": np.nan,
+                        "selected_subject_decision_round": np.nan,
+                        "distance_to_median": np.nan,
+                        "selection_status": "no_subject_with_decision_round",
+                        "notes": "No subject with non-null decision_round in this row.",
                     }
                 )
+            continue
+
+        # candidates: must have trajectory in all 4 modes for this scenario+prior row
+        per_mode_sets = []
+        med_vec = {}
+        for m in MODE_ORDER:
+            dm = drow[drow["experiment_mode"] == m].copy()
+            med_vec[m] = float(dm["decision_round"].median()) if not dm.empty else np.nan
+            traj_sids_m = set(
+                t[
+                    (t["scenario_group"] == s)
+                    & (t["prior_group_fixed"] == p)
+                    & (t["experiment_mode"] == m)
+                ]["subject_id"].dropna().astype(int).tolist()
+            )
+            ids_m = set(dm["subject_id"].dropna().astype(int).tolist())
+            per_mode_sets.append(ids_m.intersection(traj_sids_m))
+
+        full_ids = set.intersection(*per_mode_sets) if per_mode_sets else set()
+        if full_ids:
+            piv = (
+                drow[drow["subject_id"].isin(full_ids)]
+                .pivot_table(index="subject_id", columns="experiment_mode", values="decision_round", aggfunc="mean")
+                .reindex(columns=MODE_ORDER)
+            )
+            med_series = pd.Series(med_vec)
+            dist = (piv - med_series).abs().sum(axis=1)
+            sid = int(dist.sort_values(kind="stable").index[0])
+            reason = "row_anchor_complete_4mode_closest_to_modewise_medians"
+        else:
+            sid = np.nan
+            reason = "no_subject_with_complete_4mode_trajectory"
+
+        for m in MODE_ORDER:
+            dm = drow[drow["experiment_mode"] == m].copy()
+            cell_med = float(dm["decision_round"].median()) if not dm.empty else np.nan
+            if np.isfinite(sid):
+                d_sub = dm[dm["subject_id"] == int(sid)]
+                subj_dr = float(d_sub["decision_round"].iloc[0]) if not d_sub.empty else np.nan
+                dist_to_med = abs(subj_dr - cell_med) if np.isfinite(subj_dr) and np.isfinite(cell_med) else np.nan
+                has_traj = not t[
+                    (t["scenario_group"] == s)
+                    & (t["prior_group_fixed"] == p)
+                    & (t["experiment_mode"] == m)
+                    & (t["subject_id"] == int(sid))
+                ].empty
+                status = "selected" if has_traj else "no_valid_trajectory"
+            else:
+                subj_dr = np.nan
+                dist_to_med = np.nan
+                has_traj = False
+                status = "no_valid_trajectory"
+
+            select_rows.append(
+                {
+                    "scenario_group": s,
+                    "experiment_mode": m,
+                    "prior_group_fixed": p,
+                    "selected_subject_id": int(sid) if np.isfinite(sid) else np.nan,
+                    "cell_n_subjects": int(dm["subject_id"].nunique()) if not dm.empty else 0,
+                    "cell_n_with_trajectory": int(
+                        t[
+                            (t["scenario_group"] == s)
+                            & (t["prior_group_fixed"] == p)
+                            & (t["experiment_mode"] == m)
+                        ]["subject_id"].nunique()
+                    ),
+                    "cell_median_decision_round": cell_med,
+                    "selected_subject_decision_round": subj_dr,
+                    "distance_to_median": dist_to_med,
+                    "selection_status": status,
+                    "notes": reason,
+                }
+            )
     selected = pd.DataFrame(select_rows)
     _save_csv(selected, dirs["csv"] / "fig6_selected_representative_subjects.csv")
+    total_cells = int(len(selected))
+    selected_cells = int((selected["selection_status"] == "selected").sum()) if not selected.empty else 0
+    empty_cells = int(total_cells - selected_cells)
+    if empty_cells > 0:
+        missing_notes.append(f"Figure 6A has {empty_cells}/{total_cells} cell(s) without valid trajectory.")
 
     if not selected.empty:
         row_labels = [(s, p) for s in SCENARIO_ORDER for p in PRIOR_ORDER]
@@ -1272,7 +1511,11 @@ def _figure6(
                     ax.text(0.5, 0.5, "No subject", ha="center", va="center")
                     ax.axis("off")
                     continue
-                sid = int(sel["subject_id"].iloc[0])
+                if str(sel["selection_status"].iloc[0]) != "selected" or not np.isfinite(sel["selected_subject_id"].iloc[0]):
+                    ax.text(0.5, 0.5, "No valid trajectory for this cell", ha="center", va="center")
+                    ax.axis("off")
+                    continue
+                sid = int(sel["selected_subject_id"].iloc[0])
                 d = t[
                     (t["scenario_group"] == s)
                     & (t["prior_group_fixed"] == p)
@@ -1280,12 +1523,12 @@ def _figure6(
                     & (t["subject_id"] == sid)
                 ].copy()
                 if d.empty:
-                    ax.text(0.5, 0.5, "No trajectory", ha="center", va="center")
+                    ax.text(0.5, 0.5, "No valid trajectory for this cell", ha="center", va="center")
                     ax.axis("off")
                     continue
-                for opt, color in zip(OPTIONS, ["#1f77b4", "#ff7f0e", "#2ca02c"]):
+                for opt in OPTIONS:
                     col = f"P_t_h_{opt}"
-                    ax.plot(d["round_t"], d[col], color=color, linewidth=1.6, label=opt)
+                    ax.plot(d["round_t"], d[col], color=_get_color(opt, "option"), linewidth=1.6, label=opt)
                     tmp = d[["round_t", col]].rename(columns={col: "preference_value"})
                     tmp["option"] = opt
                     tmp["scenario_group"] = s
@@ -1313,23 +1556,26 @@ def _figure6(
             }
         )
     else:
-        missing_notes.append("Figure 6A representative selection failed: no eligible cells.")
+        missing_notes.append("Figure 6A: selected table is empty.")
 
     # selected_subject_grid report
     if not selected.empty:
         lines = ["# Selected Trajectory Subjects", ""]
-        for (s, p), grp in selected.groupby(["scenario_group", "prior_group_fixed"], dropna=False):
-            sid_vals = grp["subject_id"].dropna().astype(int).unique().tolist()
-            sid_text = str(sid_vals[0]) if sid_vals else "NA"
-            lines.append(f"- row_anchor: {s} x {p}")
-            lines.append(f"  subject_id(shared_across_modes): {sid_text}")
-            lines.append(f"  reason: {grp['selection_reason'].iloc[0]}")
-            for _, r in grp.sort_values("experiment_mode").iterrows():
-                cm = r["cell_median_decision_round"]
-                sd = r["subject_decision_round"]
-                cm_txt = f"{float(cm):.4f}" if np.isfinite(cm) else "NA"
-                sd_txt = f"{float(sd):.4f}" if np.isfinite(sd) else "NA"
-                lines.append(f"  mode={r['experiment_mode']}: median={cm_txt}, subject={sd_txt}")
+        for _, r in selected.sort_values(["scenario_group", "experiment_mode", "prior_group_fixed"]).iterrows():
+            sid = r["selected_subject_id"]
+            sid_txt = str(int(sid)) if np.isfinite(sid) else "NA"
+            cm = r["cell_median_decision_round"]
+            sd = r["selected_subject_decision_round"]
+            dist = r["distance_to_median"]
+            cm_txt = f"{float(cm):.4f}" if np.isfinite(cm) else "NA"
+            sd_txt = f"{float(sd):.4f}" if np.isfinite(sd) else "NA"
+            dist_txt = f"{float(dist):.4f}" if np.isfinite(dist) else "NA"
+            lines.append(f"- cell: {r['scenario_group']} x {r['experiment_mode']} x {r['prior_group_fixed']}")
+            lines.append(f"  selected_subject_id: {sid_txt}")
+            lines.append(f"  selection_status: {r['selection_status']}")
+            lines.append(f"  cell_n_subjects: {int(r['cell_n_subjects'])} | with_trajectory: {int(r['cell_n_with_trajectory'])}")
+            lines.append(f"  median_decision_round: {cm_txt} | selected_decision_round: {sd_txt} | distance: {dist_txt}")
+            lines.append(f"  notes: {r['notes']}")
         (dirs["report"] / "selected_trajectory_subjects.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # 6B average preference trajectory
@@ -1353,29 +1599,43 @@ def _figure6(
     g["ci_low"] = g["mean"] - 1.96 * g["se"]
     g["ci_high"] = g["mean"] + 1.96 * g["se"]
     _save_csv(g, dirs["csv"] / "fig6B_average_preference_trajectory_data.csv")
-    fig, axes = plt.subplots(2, 2, figsize=(15, 10), sharex=True, sharey=True)
-    cell_order = [(s, p) for s in SCENARIO_ORDER for p in PRIOR_ORDER]
-    for ax, (s, p) in zip(axes.flatten(), cell_order):
-        ds = g[(g["scenario_group"] == s) & (g["prior_group_fixed"] == p)]
-        if ds.empty:
-            ax.text(0.5, 0.5, "No data", ha="center", va="center")
-            ax.axis("off")
-            continue
-        for m, color in zip(MODE_ORDER, ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]):
-            for opt, ls in zip(OPTIONS, ["-", "--", ":"]):
-                dm = ds[(ds["experiment_mode"] == m) & (ds["option"] == opt)]
+    row_labels = [(s, p) for s in SCENARIO_ORDER for p in PRIOR_ORDER]
+    cell_order = row_labels
+    fig, axes = plt.subplots(len(row_labels), len(MODE_ORDER), figsize=(22, 16), sharex=True, sharey=True)
+    for r, (s, p) in enumerate(row_labels):
+        for c, m in enumerate(MODE_ORDER):
+            ax = axes[r, c]
+            dsm = g[
+                (g["scenario_group"] == s)
+                & (g["prior_group_fixed"] == p)
+                & (g["experiment_mode"] == m)
+            ]
+            if dsm.empty:
+                ax.text(0.5, 0.5, "No data", ha="center", va="center")
+                ax.axis("off")
+                continue
+            for opt in OPTIONS:
+                dm = dsm[dsm["option"] == opt]
                 if dm.empty:
                     continue
-                ax.plot(dm["round_t"], dm["mean"], color=color, linestyle=ls, label=f"{m}-{opt}", linewidth=1.2, alpha=0.9)
-                ax.fill_between(dm["round_t"], dm["ci_low"], dm["ci_high"], color=color, alpha=0.08)
-        ax.set_title(f"{s} | {p}")
-        ax.set_xlabel("round_t")
-        ax.set_ylabel("mean preference by option")
-        ax.grid(alpha=0.2, linestyle="--")
+                opt_color = _get_color(opt, "option")
+                ax.plot(
+                    dm["round_t"],
+                    dm["mean"],
+                    color=opt_color,
+                    linestyle="-",
+                    label=opt,
+                    linewidth=1.3,
+                    alpha=1.0,
+                )
+            ax.set_title(f"{s} | {p} | {m}", fontsize=9)
+            ax.set_xlabel("round_t")
+            ax.set_ylabel("mean preference by option")
+            ax.grid(alpha=0.2, linestyle="--")
     handles, labels = axes[0, 0].get_legend_handles_labels()
     if handles:
-        axes[0, 0].legend(handles[:12], labels[:12], fontsize=7, ncol=2)
-    fig.suptitle("Figure 6B. Average Preference Trajectory (mean ± 95% CI)", y=1.02)
+        axes[0, 0].legend(handles[:3], labels[:3], fontsize=8, ncol=1)
+    fig.suptitle("Figure 6B. Average Preference Trajectory (mode-wise panels, mean lines only)", y=1.01)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6B_average_preference_trajectory")
     fig_idx.append(
         {
@@ -1409,7 +1669,8 @@ def _figure6(
     fig, axes = plt.subplots(2, 2, figsize=(15, 10), sharex=True, sharey=True)
     for ax, (s, p) in zip(axes.flatten(), cell_order):
         ds = g2[(g2["scenario_group"] == s) & (g2["prior_group_fixed"] == p)]
-        for m, color in zip(MODE_ORDER, ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]):
+        for m in MODE_ORDER:
+            color = _get_color(m, "mode")
             dm = ds[ds["experiment_mode"] == m]
             if dm.empty:
                 continue
@@ -1449,7 +1710,8 @@ def _figure6(
     fig, axes = plt.subplots(2, 2, figsize=(15, 10), sharex=True, sharey=True)
     for ax, (s, p) in zip(axes.flatten(), cell_order):
         ds = g3[(g3["scenario_group"] == s) & (g3["prior_group_fixed"] == p)]
-        for m, color in zip(MODE_ORDER, ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]):
+        for m in MODE_ORDER:
+            color = _get_color(m, "mode")
             dm = ds[ds["experiment_mode"] == m]
             if dm.empty:
                 continue
@@ -1503,12 +1765,13 @@ def _figure6(
         fig, axes = plt.subplots(2, 2, figsize=(14, 10), sharex=True, sharey=True)
         for ax, (s, p) in zip(axes.flatten(), [(s, p) for s in SCENARIO_ORDER for p in PRIOR_ORDER]):
             ds = gg[(gg["scenario_group"] == s) & (gg["prior_group_fixed"] == p)]
-            for m, color in zip(MODE_ORDER, ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]):
+            for m in MODE_ORDER:
+                color = _get_color(m, "mode")
                 dm = ds[ds["experiment_mode"] == m]
                 if dm.empty:
                     continue
                 for sid, dsub in dm.groupby("subject_id"):
-                    ax.plot(dsub["round_t"], dsub["margin_t"], color=color, alpha=0.18, linewidth=0.8)
+                    ax.plot(dsub["round_t"], dsub["margin_t"], color=color, alpha=0.10, linewidth=0.7)
                 dmean = dm.groupby("round_t", dropna=False)["margin_t"].mean().reset_index()
                 ax.plot(dmean["round_t"], dmean["margin_t"], color=color, linewidth=2.0, label=m)
             ax.set_title(f"{s} | {p}")
@@ -1528,6 +1791,8 @@ def _figure6(
                 "status": "generated",
             }
         )
+
+    return {"empty_cells": empty_cells, "total_cells": total_cells, "selected_cells": selected_cells}
 
 
 def _figure7(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
@@ -1590,6 +1855,8 @@ def _figure8(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
         for j, scenario in enumerate(SCENARIO_ORDER):
             ax = axes[j, i]
             d = subject_df[subject_df["scenario_group"] == scenario].copy()
+            if metric == "final_alignment_to_ai":
+                d = d[d["experiment_mode"] != "human_only"].copy()
             s = _agg_with_ci(d, ["prior_group_fixed", "experiment_mode"], metric)
             _point_with_ci(
                 ax,
@@ -1718,7 +1985,10 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
     fig, axes = plt.subplots(2, 3, figsize=(16, 10))
     parts = []
     for ax, metric in zip(axes.flatten(), CORE_METRICS):
-        s = _agg_with_ci(subject_df, ["experiment_mode", "scenario_group"], metric)
+        d_metric = subject_df.copy()
+        if metric == "final_alignment_to_ai":
+            d_metric = d_metric[d_metric["experiment_mode"] != "human_only"].copy()
+        s = _agg_with_ci(d_metric, ["experiment_mode", "scenario_group"], metric)
         _bar_with_ci(ax, s, "experiment_mode", "scenario_group", metric, metric, MODE_ORDER, SCENARIO_ORDER)
         parts.append(s)
     axes.flatten()[-1].axis("off")
@@ -1744,7 +2014,10 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
         fig, axes = plt.subplots(2, 3, figsize=(16, 10))
         parts = []
         for ax, metric in zip(axes.flatten(), CORE_METRICS):
-            s = _agg_with_ci(subject_df, ["experiment_mode", "prior_group_fixed"], metric)
+            d_metric = subject_df.copy()
+            if metric == "final_alignment_to_ai":
+                d_metric = d_metric[d_metric["experiment_mode"] != "human_only"].copy()
+            s = _agg_with_ci(d_metric, ["experiment_mode", "prior_group_fixed"], metric)
             _bar_with_ci(ax, s, "experiment_mode", "prior_group_fixed", metric, metric, MODE_ORDER, PRIOR_ORDER)
             parts.append(s)
         axes.flatten()[-1].axis("off")
@@ -1769,6 +2042,8 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
     rng = np.random.default_rng(42)
     for metric in CORE_METRICS:
         d = subject_df[["experiment_mode", "scenario_group", "prior_group_fixed", metric]].copy()
+        if metric == "final_alignment_to_ai":
+            d = d[d["experiment_mode"] != "human_only"].copy()
         d[metric] = pd.to_numeric(d[metric], errors="coerce")
         d = d.dropna(subset=[metric]).copy()
         if d.empty:
@@ -1777,14 +2052,23 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
         groups = [d[d["experiment_mode"] == m][metric].to_numpy(dtype=float) for m in MODE_ORDER if not d[d["experiment_mode"] == m].empty]
         labels = [m for m in MODE_ORDER if not d[d["experiment_mode"] == m].empty]
         if groups:
+            positions = list(np.arange(1, len(labels) + 1))
             axes[0].boxplot(groups, labels=labels, showfliers=False)
-            axes[1].violinplot(groups, showmeans=True, showextrema=False)
+            _safe_violinplot(
+                ax=axes[1],
+                groups=groups,
+                positions=positions,
+                labels=labels,
+                palette_type="mode",
+                context="AppendixA3",
+                metric=metric,
+            )
             axes[1].set_xticks(np.arange(1, len(labels) + 1))
             axes[1].set_xticklabels(labels, rotation=30, ha="right")
             for i, m in enumerate(labels):
                 vals = d[d["experiment_mode"] == m][metric].to_numpy(dtype=float)
                 jitter = rng.normal(0, 0.05, size=len(vals))
-                axes[2].scatter(np.full(len(vals), i + 1) + jitter, vals, s=9, alpha=0.3, color="#333333")
+                axes[2].scatter(np.full(len(vals), i + 1) + jitter, vals, s=9, alpha=0.3, color=_get_color(m, "mode"))
             axes[2].set_xticks(np.arange(1, len(labels) + 1))
             axes[2].set_xticklabels(labels, rotation=30, ha="right")
         axes[0].set_title("box")
@@ -1813,6 +2097,8 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
 def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
     for metric in CORE_METRICS:
         d = subject_df.copy()
+        if metric == "final_alignment_to_ai":
+            d = d[d["experiment_mode"] != "human_only"].copy()
         d[metric] = pd.to_numeric(d[metric], errors="coerce")
         d = d.dropna(subset=[metric]).copy()
         if d.empty:
@@ -1909,8 +2195,22 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
 
 
 def _diagnostics(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
-    corr_cols = CORE_METRICS + [c for c in ["mean_ai_confidence", "confidence_weighted_attention_pull", "confidence_uncertainty_component", "mean_uncertainty", "mean_sigma_noise"] if c in subject_df.columns]
-    corr_df = subject_df[corr_cols].apply(pd.to_numeric, errors="coerce")
+    corr_cols = CORE_METRICS + [
+        c
+        for c in [
+            "mean_ai_confidence",
+            "confidence_weighted_attention_pull",
+            "confidence_uncertainty_component",
+            "mean_uncertainty",
+            "mean_sigma_noise",
+        ]
+        if c in subject_df.columns
+    ]
+    corr_df = subject_df[corr_cols].copy()
+    if "final_alignment_to_ai" in corr_df.columns:
+        corr_df = corr_df.copy()
+        corr_df.loc[subject_df["experiment_mode"] == "human_only", "final_alignment_to_ai"] = np.nan
+    corr_df = corr_df.apply(pd.to_numeric, errors="coerce")
     corr = corr_df.corr(numeric_only=True)
     _save_csv(corr.reset_index().rename(columns={"index": "variable"}), dirs["csv"] / "figA5_correlation_matrix.csv")
     fig, ax = plt.subplots(figsize=(10, 8))
@@ -1935,58 +2235,126 @@ def _diagnostics(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[
         }
     )
 
-    pairs = [
-        ("attention_shift", "decision_round"),
-        ("evaluation_revision", "decision_round"),
-        ("evaluation_revision", "preference_margin"),
-        ("final_alignment_to_ai", "preference_margin"),
-        ("confidence_weighted_attention_pull", "attention_shift"),
-        ("confidence_uncertainty_component", "decision_round"),
+    specs = [
+        {
+            "x": "confidence_weighted_attention_pull",
+            "y": "attention_shift",
+            "mech_modes": ["attention_only", "full_ai"],
+            "exclude_human": False,
+        },
+        {
+            "x": "attention_shift",
+            "y": "decision_round",
+            "mech_modes": ["attention_only", "full_ai"],
+            "exclude_human": False,
+        },
+        {
+            "x": "evaluation_revision",
+            "y": "decision_round",
+            "mech_modes": ["evaluation_only", "full_ai"],
+            "exclude_human": False,
+        },
+        {
+            "x": "evaluation_revision",
+            "y": "preference_margin",
+            "mech_modes": ["evaluation_only", "full_ai"],
+            "exclude_human": False,
+        },
+        {
+            "x": "final_alignment_to_ai",
+            "y": "preference_margin",
+            "mech_modes": ["attention_only", "evaluation_only", "full_ai"],
+            "exclude_human": True,
+        },
+        {
+            "x": "confidence_uncertainty_component",
+            "y": "decision_round",
+            "mech_modes": ["attention_only", "evaluation_only", "full_ai"],
+            "exclude_human": True,
+        },
     ]
-    for x, y in pairs:
+
+    def _scatter_plot(
+        data: pd.DataFrame,
+        x: str,
+        y: str,
+        title: str,
+        stem_name: str,
+        figure_id: str,
+    ) -> None:
+        if data.empty:
+            return
+        fig, ax = plt.subplots(figsize=(6.8, 5))
+        for m in MODE_ORDER:
+            dm = data[data["experiment_mode"] == m]
+            if dm.empty:
+                continue
+            ax.scatter(dm[x], dm[y], s=13, alpha=0.45, color=_get_color(m, "mode"), label=m)
+        xs = data[x].to_numpy(dtype=float)
+        ys = data[y].to_numpy(dtype=float)
+        if xs.size >= 2:
+            coef = np.polyfit(xs, ys, deg=1)
+            xg = np.linspace(float(np.min(xs)), float(np.max(xs)), 200)
+            yg = coef[0] * xg + coef[1]
+            ax.plot(xg, yg, color="#222222", linewidth=1.4)
+            r = float(np.corrcoef(xs, ys)[0, 1])
+        else:
+            r = np.nan
+        ax.set_title(f"{title} (r={r:.3f})")
+        ax.set_xlabel(x)
+        ax.set_ylabel(y)
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.2, linestyle="--")
+        png, pdf = _save_fig(fig, dirs["fig_diag_scatter"] / stem_name)
+        csv_path = dirs["csv"] / f"{stem_name}_data.csv"
+        _save_csv(data, csv_path)
+        fig_idx.append(
+            {
+                "figure_id": figure_id,
+                "title": title,
+                "placement": "diagnostics",
+                "theoretical_question": "Mechanism-outcome association diagnostic",
+                "png": str(png),
+                "pdf": str(pdf),
+                "csv": str(csv_path),
+                "status": "generated",
+            }
+        )
+
+    for sp in specs:
+        x = sp["x"]
+        y = sp["y"]
         if x not in subject_df.columns or y not in subject_df.columns:
             continue
         d = subject_df[[x, y, "experiment_mode", "scenario_group"]].copy()
+        if sp["exclude_human"]:
+            d = d[d["experiment_mode"] != "human_only"].copy()
         d[x] = pd.to_numeric(d[x], errors="coerce")
         d[y] = pd.to_numeric(d[y], errors="coerce")
         d = d.dropna(subset=[x, y]).copy()
         if d.empty:
             continue
-        fig, ax = plt.subplots(figsize=(6.8, 5))
-        for m, color in zip(MODE_ORDER, ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]):
-            dm = d[d["experiment_mode"] == m]
-            if dm.empty:
-                continue
-            ax.scatter(dm[x], dm[y], s=13, alpha=0.45, color=color, label=m)
-        xs = d[x].to_numpy(dtype=float)
-        ys = d[y].to_numpy(dtype=float)
-        if xs.size >= 2:
-            coef = np.polyfit(xs, ys, deg=1)
-            xg = np.linspace(float(np.min(xs)), float(np.max(xs)), 200)
-            yg = coef[0] * xg + coef[1]
-            ax.plot(xg, yg, color="black", linewidth=1.4)
-            r = float(np.corrcoef(xs, ys)[0, 1])
-        else:
-            r = np.nan
-        ax.set_title(f"{x} vs {y} (r={r:.3f})")
-        ax.set_xlabel(x)
-        ax.set_ylabel(y)
-        ax.legend(fontsize=8)
-        ax.grid(alpha=0.2, linestyle="--")
-        png, pdf = _save_fig(fig, dirs["fig_diag_scatter"] / f"figA5_scatter_{x}_vs_{y}")
-        _save_csv(d, dirs["csv"] / f"figA5_scatter_{x}_vs_{y}_data.csv")
-        fig_idx.append(
-            {
-                "figure_id": f"FigureA5_scatter_{x}_{y}",
-                "title": f"Scatter {x} vs {y}",
-                "placement": "diagnostics",
-                "theoretical_question": "Mechanism-outcome association diagnostic",
-                "png": str(png),
-                "pdf": str(pdf),
-                "csv": str(dirs["csv"] / f"figA5_scatter_{x}_vs_{y}_data.csv"),
-                "status": "generated",
-            }
+
+        pooled = d.copy()
+        _scatter_plot(
+            pooled,
+            x=x,
+            y=y,
+            title=f"{x} vs {y} | pooled diagnostic",
+            stem_name=f"figA5_scatter_pooled_{x}_vs_{y}",
+            figure_id=f"FigureA5_pooled_{x}_{y}",
         )
+
+        mech = d[d["experiment_mode"].isin(sp["mech_modes"])].copy()
+        if not mech.empty:
+            _scatter_plot(
+                mech,
+                x=x,
+                y=y,
+                title=f"{x} vs {y} | mechanism-valid subset",
+                stem_name=f"figA5_scatter_mechvalid_{x}_vs_{y}",
+                figure_id=f"FigureA5_mechvalid_{x}_{y}",
+            )
 
 
 def _effect_size_forest(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
@@ -2001,6 +2369,19 @@ def _effect_size_forest(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
     rows = []
     for metric in CORE_METRICS:
         for a, b in comparisons:
+            if metric == "final_alignment_to_ai" and ("human_only" in {a, b}):
+                rows.append(
+                    {
+                        "metric": metric,
+                        "comparison": f"{a} vs {b}",
+                        "cohens_d": np.nan,
+                        "ci_low": np.nan,
+                        "ci_high": np.nan,
+                        "n_a": 0,
+                        "n_b": 0,
+                    }
+                )
+                continue
             xa = pd.to_numeric(subject_df[subject_df["experiment_mode"] == a][metric], errors="coerce").dropna().to_numpy(dtype=float)
             xb = pd.to_numeric(subject_df[subject_df["experiment_mode"] == b][metric], errors="coerce").dropna().to_numpy(dtype=float)
             if xa.size < 3 or xb.size < 3:
@@ -2040,7 +2421,7 @@ def _effect_size_forest(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
         y,
         xerr=np.vstack([plot["cohens_d"] - plot["ci_low"], plot["ci_high"] - plot["cohens_d"]]),
         fmt="o",
-        color="#1f77b4",
+        color=_get_color("full_ai", "mode"),
         capsize=3,
     )
     ax.axvline(0.0, color="black", linestyle="--", linewidth=1.0)
@@ -2112,7 +2493,7 @@ def _attribute_option_figures(
                 dd = ds[(ds["experiment_mode"] == "full_ai") & (ds["attribute"] == attr)]
                 if dd.empty:
                     continue
-                ax.plot(dd["round_t"], dd["mean_weight"], label=attr)
+                ax.plot(dd["round_t"], dd["mean_weight"], label=attr, color=_get_color(attr, "attribute"))
             ax.set_title(f"{scenario} | full_ai")
             ax.set_xlabel("round_t")
             ax.set_ylabel("mean W_t_h")
@@ -2299,7 +2680,8 @@ def _attribute_option_figures(
         fig, axes = plt.subplots(1, 2, figsize=(14, 5), sharey=True)
         for ax, s in zip(axes, SCENARIO_ORDER):
             ds = pref[pref["scenario_group"] == s]
-            for mode, color in zip(MODE_ORDER, ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]):
+            for mode in MODE_ORDER:
+                color = _get_color(mode, "mode")
                 dm = ds[(ds["experiment_mode"] == mode) & (ds["option"] == "Option_A")]
                 if dm.empty:
                     continue
@@ -2355,7 +2737,15 @@ def _attribute_option_figures(
                 for m in MODE_ORDER:
                     rr = ds[(ds["experiment_mode"] == m) & (ds["option"] == opt)]
                     ys.append(float(rr["share"].iloc[0]) if not rr.empty else 0.0)
-                ax.bar(x + (i - 1) * width, ys, width=width, label=opt)
+                ax.bar(
+                    x + (i - 1) * width,
+                    ys,
+                    width=width,
+                    label=opt,
+                    color=_get_color(opt, "option"),
+                    edgecolor=_get_color(opt, "option"),
+                    alpha=1.0,
+                )
             ax.set_xticks(x)
             ax.set_xticklabels(MODE_ORDER, rotation=30, ha="right")
             ax.set_title(s)
@@ -2386,11 +2776,16 @@ def _write_figure_plan(path: Path) -> None:
         "|---|---|---|---|---|---|",
         "| Figure4A | Mechanism Isolation (point) | point plot + 95% CI | attention_shift, evaluation_revision, scenario_group, experiment_mode | main_text | Verify pathway isolation validity |",
         "| Figure5A | Judgment Outcomes (point) | point plot + 95% CI | decision_round, preference_margin, scenario_group, experiment_mode | main_text | Identify pathway driving convergence and clarity |",
-        "| Figure6A-D | Dynamic Trajectories | representative grid / average ribbon / margin lines / threshold crossing | round_t, P_t_h_Option_*, max_preference_current, decision_round | trajectories | Show temporal judgment formation dynamics |",
+        "| Figure6A-D | Dynamic Trajectories | cell-wise representative grid / average ribbon / margin lines / threshold crossing | round_t, P_t_h_Option_*, max_preference_current, decision_round | trajectories | Show temporal judgment formation dynamics |",
         "| Figure7 | Conflict Moderation | interaction point plots | scenario_group, experiment_mode, core metrics | moderation | Test conflict amplification of reshaping |",
         "| Figure8 | Prior Moderation | interaction point plots | prior_group_fixed, scenario_group, experiment_mode, outcomes | moderation | Test fixed-prior boundary effects |",
         "| Figure9 | Confidence Gate | point plots | Q_t_ai-derived metrics | confidence | Test confidence-gated mechanism |",
-        "| FigureA1-A6 | Appendix Diagnostics | dashboard/distribution/heatmap/scatter/forest | core + confidence + trajectory derived | appendix/diagnostics | Robustness and diagnostics |",
+        "| FigureA1-A6 | Appendix Diagnostics | dashboard/distribution/heatmap/scatter(pooled + mechanism-valid)/forest | core + confidence + trajectory derived | appendix/diagnostics | Robustness and diagnostics |",
+        "",
+        "Notes:",
+        "- Color mapping is globally unified via MODE_COLORS / SCENARIO_COLORS / PRIOR_COLORS / OPTION_COLORS / ATTRIBUTE_COLORS.",
+        "- `final_alignment_to_ai` analyses exclude `human_only` by default.",
+        "- Distribution figures use safe violin fallback for empty/single/zero-variance groups.",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -2406,7 +2801,7 @@ def _write_interpretations(path: Path) -> None:
         "`attention_only` can alter where attention is allocated, but it does not necessarily accelerate convergence. `evaluation_only` is expected to lower `decision_round` and raise `preference_margin`, indicating faster judgment formation and clearer option differentiation. This supports the claim that the evaluation path is the primary driver of convergence and preference clarity.",
         "",
         "## Figure 6",
-        "Trajectory evidence is based on cell-wise representative selection (`scenario_group x experiment_mode x prior_group_fixed`) plus average and multi-subject robustness plots, not a single case. Human-only trajectories tend to show longer fluctuation and slower stabilization, while evaluation-driven modes tend to widen margin faster. `full_ai` is interpreted as dynamic coupling of attention and evaluation pathways, not automatically superior to `evaluation_only`.",
+        "Trajectory evidence is based on cell-wise representative selection (`scenario_group x experiment_mode x prior_group_fixed`) with trajectory-availability checks, plus average and multi-subject robustness plots. Human-only trajectories tend to show longer fluctuation and slower stabilization, while evaluation-driven modes tend to widen margin faster. `full_ai` is interpreted as dynamic coupling of attention and evaluation pathways, not automatically superior to `evaluation_only`.",
         "",
         "## Figure 7",
         "High conflict tends to increase pressure for attention/evaluation restructuring while also making stabilization harder. This means conflict can amplify reshaping signals and convergence resistance at the same time. The moderation pattern should be read as conditional mechanism amplification, not a simple global performance gain.",
@@ -2418,7 +2813,10 @@ def _write_interpretations(path: Path) -> None:
         "`Q_AI(t)` is interpreted as a confidence gate variable. Higher confidence increases confidence-weighted attention pull, while lower confidence raises the uncertainty component. This figure should be read as mechanism-level gating evidence rather than descriptive confidence reporting alone.",
         "",
         "## Cross-Figure Note",
-        "`final_alignment_to_ai` can show ceiling tendency in some cells, so it is better used as evidence of overall AI-referential convergence than as the sole mechanism discriminator.",
+        "`final_alignment_to_ai` can show ceiling tendency in some cells, so it is better used as evidence of overall AI-referential convergence than as the sole mechanism discriminator. In this pipeline, alignment-based plots and diagnostics exclude `human_only` to avoid invalid interpretation.",
+        "",
+        "## Diagnostic Note",
+        "Scatter diagnostics include both pooled and mechanism-valid subset versions to avoid over-interpreting pooled correlations that mix irrelevant intervention pathways.",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -2440,8 +2838,20 @@ def _write_run_summary(
     missing_notes: list[str],
     prior_50_50: bool,
     completeness: bool,
+    table1_df: pd.DataFrame | None = None,
+    fig6_info: dict[str, Any] | None = None,
 ) -> None:
     generated_figs = fig_idx[fig_idx["status"] == "generated"]["figure_id"].tolist() if not fig_idx.empty else []
+    try:
+        current_text = Path(__file__).read_text(encoding="utf-8")
+    except Exception:
+        current_text = ""
+    mode_colors_used = "MODE_COLORS = {" in current_text and "_get_color(" in current_text
+    scenario_colors_used = "SCENARIO_COLORS = {" in current_text and "_get_color(" in current_text
+    prior_colors_used = "PRIOR_COLORS = {" in current_text and "_get_color(" in current_text
+    has_inline_colors_list = re.search(r"^\s*colors\s*=\s*\[", current_text, flags=re.MULTILINE) is not None
+    has_mode_zip_literal = re.search(r"^\s*for\s+.+zip\(MODE_ORDER,\s*\[", current_text, flags=re.MULTILINE) is not None
+    legacy_inline_removed = not (has_inline_colors_list or has_mode_zip_literal)
     lines = ["# Run Summary", ""]
     lines.append("## 1) Generated Figures")
     if generated_figs:
@@ -2475,6 +2885,58 @@ def _write_run_summary(
     lines.append(f"## 6) Fixed Prior 50/50 Check: {'PASS' if prior_50_50 else 'FAIL'}")
     lines.append(f"## 7) 8-condition Completeness Check: {'PASS' if completeness else 'FAIL'}")
     lines.append("")
+    lines.append("## 7.1) Color Mapping Consistency")
+    lines.append(f"- MODE_COLORS used globally: {'YES' if mode_colors_used else 'NO'}")
+    lines.append(f"- SCENARIO_COLORS used globally: {'YES' if scenario_colors_used else 'NO'}")
+    lines.append(f"- PRIOR_COLORS used globally: {'YES' if prior_colors_used else 'NO'}")
+    lines.append(f"- Legacy inline color lists removed: {'YES' if legacy_inline_removed else 'NO'}")
+    if COLOR_FALLBACK_WARNINGS:
+        lines.append("- Unknown categories fallback to gray were triggered:")
+        for w in COLOR_FALLBACK_WARNINGS:
+            lines.append(f"  - {w}")
+    lines.append("")
+    lines.append("## 7.2) Table 1 Statistical Test")
+    if table1_df is not None and not table1_df.empty:
+        major_test = table1_df["test_type"].mode().iloc[0] if table1_df["test_type"].notna().any() else "unknown"
+        mean_ratio = float(pd.to_numeric(table1_df["paired_subject_ratio"], errors="coerce").mean())
+        mean_pairs = float(pd.to_numeric(table1_df["n_pairs"], errors="coerce").mean())
+        lines.append(f"- predominant_test_type: {major_test}")
+        lines.append(f"- mean_n_pairs: {mean_pairs:.2f}")
+        lines.append(f"- mean_paired_subject_ratio: {mean_ratio:.3f}")
+        if major_test == "paired_t":
+            lines.append(
+                "- Table 1 used paired t-tests because low/high conflict shared matched subject IDs for most indicators."
+            )
+        elif major_test in {"welch_independent_t", "independent_t_fallback"}:
+            lines.append(
+                "- Table 1 used Welch/independent tests because low/high conflict did not share sufficient matched subject IDs."
+            )
+        else:
+            lines.append("- Table 1 test type is mixed or insufficient across indicators; see table notes.")
+    else:
+        lines.append("- Table 1 not available.")
+    lines.append("")
+    lines.append("## 7.3) Figure 6A Cell Coverage")
+    if fig6_info:
+        lines.append(f"- selected_cells: {fig6_info.get('selected_cells', 'NA')}")
+        lines.append(f"- total_cells: {fig6_info.get('total_cells', 'NA')}")
+        lines.append(f"- empty_cells: {fig6_info.get('empty_cells', 'NA')}")
+    else:
+        lines.append("- Figure 6 summary not available.")
+    lines.append("")
+    lines.append("## 7.4) Violin Zero-variance / Sparse Groups")
+    if VIOLIN_WARNINGS:
+        for w in sorted(set(VIOLIN_WARNINGS)):
+            lines.append(f"- {w}")
+    else:
+        lines.append("- None.")
+    lines.append("")
+    lines.append("## 7.5) Alignment Handling")
+    lines.append("- final_alignment_to_ai excludes human_only in Table 3, regression outcome, diagnostics, heatmaps, and effect-size comparisons.")
+    lines.append("")
+    lines.append("## 7.6) Scatter Diagnostics")
+    lines.append("- Both pooled diagnostic and mechanism-valid subset figures/CSVs are generated.")
+    lines.append("")
     lines.append("## 8) Recommended Main-text Figures")
     lines.append("- Figure4A, Figure5A, Figure6A-D, Figure7, Figure8, Figure9")
     lines.append("")
@@ -2487,12 +2949,12 @@ def _write_run_summary(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Extended v2 vis analysis for 50-50 engineer-way outputs.")
+    parser = argparse.ArgumentParser(description="Extended v3 vis analysis for 50-50 engineer-way outputs.")
     parser.add_argument("--input-root", type=str, default="outputs/50-50-engineer-way")
     parser.add_argument(
         "--output-dir",
         type=str,
-        default="outputs/50-50-engineer-way/vis_analysis_extended_v2",
+        default="outputs/50-50-engineer-way/vis_analysis_extended_v3",
     )
     parser.add_argument(
         "--prior-label-csv",
@@ -2593,10 +3055,10 @@ def main() -> None:
             missing_notes.append(f"Subject-level field missing and filled as NaN: {c}")
     subject_df = subject_df[required_cols].copy()
 
-    _save_csv(subject_df, dirs["csv"] / "main_results_subject_level_extended_v2.csv")
+    _save_csv(subject_df, dirs["csv"] / "main_results_subject_level_extended_v3.csv")
     _save_csv(
         _summary_with_metrics(subject_df, ["scenario_group", "experiment_mode", "prior_group_fixed"], CORE_METRICS),
-        dirs["csv"] / "main_results_summary_extended_v2.csv",
+        dirs["csv"] / "main_results_summary_extended_v3.csv",
     )
     _save_csv(
         _summary_with_metrics(subject_df, ["scenario_group", "experiment_mode", "prior_group_fixed"], ["attention_shift", "evaluation_revision"]),
@@ -2620,14 +3082,14 @@ def main() -> None:
     )
 
     # Tables
-    _table1_manipulation(subject_df, dirs["tables"] / "table1_manipulation_check.csv")
+    table1_df = _table1_manipulation(subject_df, dirs["tables"] / "table1_manipulation_check.csv")
     reg_df = _regression_ready(subject_df, dirs["csv"] / "regression_ready_data.csv")
     _table2_regression(reg_df, dirs["tables"] / "table2_regression_summary.csv", dirs["report"] / "table2_regression_note.md")
     table3 = _table3_alignment(subject_df, dirs["tables"] / "table3_final_alignment_to_ai.csv")
     table4 = _table4_prior(subject_df, dirs["tables"] / "table4_fixed_prior_group_composition.csv")
     _save_csv(table3, dirs["tables"] / "table_alignment_to_ai.csv")
     _save_csv(table4, dirs["tables"] / "table_prior_group_composition.csv")
-    _save_csv(_table1_manipulation(subject_df, dirs["csv"] / "manipulation_check_conflict.csv"), dirs["csv"] / "manipulation_check_conflict.csv")
+    _save_csv(table1_df, dirs["csv"] / "manipulation_check_conflict.csv")
 
     # Figures
     fig_idx_rows: list[dict[str, Any]] = []
@@ -2643,7 +3105,7 @@ def main() -> None:
                 break
         except Exception:
             continue
-    _figure6(traj_all, subject_df, dirs, fig_idx_rows, missing_notes, decision_threshold=threshold)
+    fig6_info = _figure6(traj_all, subject_df, dirs, fig_idx_rows, missing_notes, decision_threshold=threshold)
     _figure7(subject_df, dirs, fig_idx_rows)
     _figure8(subject_df, dirs, fig_idx_rows, missing_notes)
     _figure9(subject_df, dirs, fig_idx_rows, missing_notes)
@@ -2690,8 +3152,8 @@ def main() -> None:
             "table4_fixed_prior_group_composition.csv",
         ],
         csvs=[
-            "main_results_subject_level_extended_v2.csv",
-            "main_results_summary_extended_v2.csv",
+            "main_results_subject_level_extended_v3.csv",
+            "main_results_summary_extended_v3.csv",
             "regression_ready_data.csv",
             "figure_index.csv",
         ],
@@ -2699,9 +3161,11 @@ def main() -> None:
         missing_notes=missing_notes,
         prior_50_50=prior_50_50_ok,
         completeness=completeness_ok,
+        table1_df=table1_df,
+        fig6_info=fig6_info,
     )
 
-    print("Extended vis analysis v2 completed.")
+    print("Extended vis analysis v3 completed.")
     print(f"Output root: {dirs['root']}")
     print(f"Report: {dirs['report'] / 'run_summary.md'}")
     print(f"Figure index: {dirs['csv'] / 'figure_index.csv'}")

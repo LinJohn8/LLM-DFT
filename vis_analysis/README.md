@@ -91,22 +91,22 @@ Main outputs in each run folder:
 - `selected_runs_summary.csv`
 - `warnings.txt`
 
-## Extended v2 Pipeline
+## Extended v3 Pipeline
 
 For paper-oriented extended outputs (audit + tables + trajectories + diagnostics):
 
 ```powershell
 .\.venv\Scripts\python vis_analysis\run_vis_analysis_extended.py `
   --input-root outputs\50-50-engineer-way `
-  --output-dir outputs\50-50-engineer-way\vis_analysis_extended_v2 `
+  --output-dir outputs\50-50-engineer-way\vis_analysis_extended_v3 `
   --prior-label-csv data_source\Wellbeing_balanced_100_threshold_0p3095_prior_labels_seq_1_100.csv `
   --prior-group-col prior_group_fixed
 ```
 
 Extended outputs include:
 
-- `csv/main_results_subject_level_extended_v2.csv`
-- `csv/main_results_summary_extended_v2.csv`
+- `csv/main_results_subject_level_extended_v3.csv`
+- `csv/main_results_summary_extended_v3.csv`
 - `tables/table1_manipulation_check.csv` ... `table4_fixed_prior_group_composition.csv`
 - `figures/main_text/`, `figures/appendix/`, `figures/trajectories/`, `figures/confidence/`, `figures/moderation/`, `figures/diagnostics/`, `figures/distributions/`, `figures/heatmaps/`, `figures/effect_sizes/`
 - `report/code_logic_audit.md`
@@ -115,3 +115,12 @@ Extended outputs include:
 - `report/figure_interpretations.md`
 - `report/selected_trajectory_subjects.md`
 - `report/run_summary.md`
+
+v3 highlights:
+
+- Global color mapping consistency across all figures (`MODE_COLORS`, `SCENARIO_COLORS`, `PRIOR_COLORS`, `OPTION_COLORS`, `ATTRIBUTE_COLORS`).
+- Table 1 automatically reports `paired_t` vs `welch_independent_t` logic with matched-subject ratio.
+- Figure 6A uses cell-wise representative selection with trajectory availability checks.
+- Violin/distribution plots have zero-variance and sparse-group fallback (no crash).
+- `final_alignment_to_ai` analyses exclude `human_only` by default.
+- Scatter diagnostics generate both pooled and mechanism-valid subsets.
