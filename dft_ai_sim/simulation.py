@@ -46,6 +46,24 @@ from .mapping import (
 )
 
 
+def _try_get_locked_prior_from_row(row: pd.Series) -> Tuple[float | None, str | None]:
+    """
+    Optional lock-in path:
+    If input CSV already provides prior_certainty_score/prior_group, use them directly
+    so cross-scenario runs keep exactly the same initial prior grouping.
+    """
+    score_raw = row.get("prior_certainty_score", np.nan)
+    group_raw = str(row.get("prior_group", "")).strip().lower()
+    valid_group = group_raw in {"weak_prior", "strong_prior"}
+    score_ok = not pd.isna(score_raw)
+
+    if not valid_group or not score_ok:
+        return None, None
+
+    score = float(np.clip(float(score_raw), 0.0, 1.0))
+    return score, group_raw
+
+
 def compute_prior_certainty_score(W0_h: np.ndarray, U0_h: np.ndarray, P0_h: np.ndarray, config) -> Tuple[float, str]:
     """
     Compute subject prior certainty before AI enters the dynamic loop.
@@ -157,7 +175,11 @@ def run_single_subject_simulation(
     M_t_h = M0_h.copy()
     P_t_h = build_initial_preference(attribute_profile, scenario_config)
     U_t_h = build_initial_uncertainty(attribute_profile, scenario_config)
-    prior_certainty_score, prior_group = compute_prior_certainty_score(W0_h, U_t_h, P_t_h, config)
+    locked_prior_score, locked_prior_group = _try_get_locked_prior_from_row(row)
+    if locked_prior_score is not None and locked_prior_group is not None:
+        prior_certainty_score, prior_group = locked_prior_score, locked_prior_group
+    else:
+        prior_certainty_score, prior_group = compute_prior_certainty_score(W0_h, U_t_h, P_t_h, config)
 
     C = build_comparison_matrix(num_options)
     experiment_mode = str(getattr(config, "experiment_mode", "full_ai")).strip().lower()

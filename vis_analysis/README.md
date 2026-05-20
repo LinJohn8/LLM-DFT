@@ -30,6 +30,12 @@ JSON config mode:
 
 ```powershell
 .\.venv\Scripts\python vis_analysis\run_vis_analysis.py --config vis_analysis\runs_config.json
+
+# Re-label prior groups by score threshold (optional)
+.\.venv\Scripts\python vis_analysis\run_vis_analysis.py --config vis_analysis\runs_config.json --prior-threshold 0.25
+
+# Force fixed prior labels from a reference CSV (optional)
+.\.venv\Scripts\python vis_analysis\run_vis_analysis.py --config vis_analysis\runs_config.json --prior-label-csv data_source\Wellbeing_balanced_100_threshold_0p3095_prior_scores.csv
 ```
 
 ## JSON config format
@@ -73,12 +79,39 @@ Main outputs in each run folder:
 
 - `main_results_summary.csv`
 - `main_results_subject_level.csv`
+- `confidence_summary.csv`
+- `confidence_subject_level.csv`
 - `fig_mechanism_by_mode.png`
 - `fig_scenario_comparison.png`
 - `fig_decision_round.png`
 - `fig_alignment_to_ai.png`
 - `fig_prior_group_comparison.png`
+- `fig_confidence_by_mode.png`
 - `fig_main_dashboard.png`
 - `selected_runs_summary.csv`
 - `warnings.txt`
 
+## Extended v2 Pipeline
+
+For paper-oriented extended outputs (audit + tables + trajectories + diagnostics):
+
+```powershell
+.\.venv\Scripts\python vis_analysis\run_vis_analysis_extended.py `
+  --input-root outputs\50-50-engineer-way `
+  --output-dir outputs\50-50-engineer-way\vis_analysis_extended_v2 `
+  --prior-label-csv data_source\Wellbeing_balanced_100_threshold_0p3095_prior_labels_seq_1_100.csv `
+  --prior-group-col prior_group_fixed
+```
+
+Extended outputs include:
+
+- `csv/main_results_subject_level_extended_v2.csv`
+- `csv/main_results_summary_extended_v2.csv`
+- `tables/table1_manipulation_check.csv` ... `table4_fixed_prior_group_composition.csv`
+- `figures/main_text/`, `figures/appendix/`, `figures/trajectories/`, `figures/confidence/`, `figures/moderation/`, `figures/diagnostics/`, `figures/distributions/`, `figures/heatmaps/`, `figures/effect_sizes/`
+- `report/code_logic_audit.md`
+- `report/data_quality_check.md`
+- `report/figure_plan.md`
+- `report/figure_interpretations.md`
+- `report/selected_trajectory_subjects.md`
+- `report/run_summary.md`

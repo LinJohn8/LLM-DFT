@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from .analysis_utils import EXPERIMENT_MODE_ORDER, METRIC_COLUMNS, PRIOR_ORDER, SCENARIO_ORDER
+from .analysis_utils import CONFIDENCE_COLUMNS, EXPERIMENT_MODE_ORDER, METRIC_COLUMNS, PRIOR_ORDER, SCENARIO_ORDER
 
 METRIC_LABELS = {
     "attention_shift": "Attention Shift",
@@ -14,6 +14,16 @@ METRIC_LABELS = {
     "preference_margin": "Preference Margin",
     "decision_round": "Decision Round",
     "final_alignment_to_ai": "Final Alignment to AI",
+}
+
+CONFIDENCE_LABELS = {
+    "confidence_mean": "Confidence Mean (Q_t_ai)",
+    "confidence_std": "Confidence Std (Q_t_ai)",
+    "confidence_final": "Final Confidence (Q_t_ai)",
+    "confidence_min": "Min Confidence (Q_t_ai)",
+    "confidence_max": "Max Confidence (Q_t_ai)",
+    "confidence_range": "Confidence Range",
+    "confidence_rounds": "Confidence Rounds",
 }
 
 
@@ -245,9 +255,14 @@ def plot_main_dashboard(subject_df: pd.DataFrame, out_path: Path) -> None:
         "decision_round",
         "final_alignment_to_ai",
         "preference_margin",
+        "confidence_mean",
     ]
     for i, metric in enumerate(layout):
         ax = axes.flatten()[i]
+        if metric not in subject_df.columns:
+            ax.text(0.5, 0.5, "No data", ha="center", va="center")
+            ax.axis("off")
+            continue
         stats = _mean_sem_by_groups(subject_df, metric, ["experiment_mode", "scenario_group"])
         x_order = [x for x in EXPERIMENT_MODE_ORDER if x in set(stats["experiment_mode"])]
         hue_order = [x for x in SCENARIO_ORDER if x in set(stats["scenario_group"])]
@@ -262,10 +277,9 @@ def plot_main_dashboard(subject_df: pd.DataFrame, out_path: Path) -> None:
             hue_order=hue_order,
             x_col="experiment_mode",
             hue_col="scenario_group",
-            ylabel=METRIC_LABELS[metric],
-            title=METRIC_LABELS[metric],
+            ylabel=METRIC_LABELS.get(metric, CONFIDENCE_LABELS.get(metric, metric)),
+            title=METRIC_LABELS.get(metric, CONFIDENCE_LABELS.get(metric, metric)),
         )
-    axes.flatten()[-1].axis("off")
     handles, labels = axes.flatten()[0].get_legend_handles_labels()
     if handles:
         fig.legend(handles, labels, loc="upper center", ncol=len(labels), bbox_to_anchor=(0.5, 1.02))
@@ -274,3 +288,50 @@ def plot_main_dashboard(subject_df: pd.DataFrame, out_path: Path) -> None:
     fig.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
 
+
+def plot_confidence_by_mode(subject_df: pd.DataFrame, out_path: Path) -> None:
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9))
+    axes_flat = axes.flatten()
+    metric_order = [
+        "confidence_mean",
+        "confidence_final",
+        "confidence_std",
+        "confidence_range",
+        "confidence_rounds",
+    ]
+    for idx, metric in enumerate(metric_order):
+        ax = axes_flat[idx]
+        if metric not in subject_df.columns:
+            ax.text(0.5, 0.5, "No data", ha="center", va="center")
+            ax.axis("off")
+            continue
+        data = subject_df.dropna(subset=[metric]).copy()
+        if data.empty:
+            ax.text(0.5, 0.5, "No data", ha="center", va="center")
+            ax.axis("off")
+            continue
+        stats = _mean_sem_by_groups(data, metric, ["experiment_mode", "scenario_group"])
+        x_order = [x for x in EXPERIMENT_MODE_ORDER if x in set(stats["experiment_mode"])]
+        hue_order = [x for x in SCENARIO_ORDER if x in set(stats["scenario_group"])]
+        if not x_order or not hue_order:
+            ax.text(0.5, 0.5, "No data", ha="center", va="center")
+            ax.axis("off")
+            continue
+        _bar_grouped(
+            ax=ax,
+            stats_df=stats,
+            x_order=x_order,
+            hue_order=hue_order,
+            x_col="experiment_mode",
+            hue_col="scenario_group",
+            ylabel=CONFIDENCE_LABELS.get(metric, metric),
+            title=CONFIDENCE_LABELS.get(metric, metric),
+        )
+    axes_flat[-1].axis("off")
+    handles, labels = axes_flat[0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc="upper center", ncol=len(labels), bbox_to_anchor=(0.5, 1.02))
+    fig.suptitle("Confidence Metrics by Mode and Scenario", fontsize=14, y=1.08)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)

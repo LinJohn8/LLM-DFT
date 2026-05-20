@@ -10,6 +10,7 @@ import pandas as pd
 
 from .analysis_utils import (
     BASE_COLUMNS,
+    CONFIDENCE_COLUMNS,
     METRIC_COLUMNS,
     TARGET_FEEDBACK_MODE,
     TARGET_UNCERTAINTY_MODE,
@@ -166,12 +167,54 @@ def _safe_numeric(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
     return out
 
 
+def _build_confidence_subject_rowset(ai_df: pd.DataFrame) -> pd.DataFrame:
+    cols = ["subject_id"] + CONFIDENCE_COLUMNS
+    if ai_df.empty or "subject_id" not in ai_df.columns or "Q_t_ai" not in ai_df.columns:
+        return pd.DataFrame(columns=cols)
+
+    work = ai_df.copy()
+    work["subject_id"] = pd.to_numeric(work["subject_id"], errors="coerce")
+    work["Q_t_ai"] = pd.to_numeric(work["Q_t_ai"], errors="coerce")
+    if "round_t" in work.columns:
+        work["round_t"] = pd.to_numeric(work["round_t"], errors="coerce")
+    else:
+        work["round_t"] = np.nan
+    work = work.dropna(subset=["subject_id", "Q_t_ai"]).copy()
+    if work.empty:
+        return pd.DataFrame(columns=cols)
+    work["subject_id"] = work["subject_id"].astype(int)
+
+    grouped = work.groupby("subject_id", dropna=False)
+    stat = grouped["Q_t_ai"].agg(["mean", "std", "min", "max", "count"]).reset_index()
+    stat = stat.rename(
+        columns={
+            "mean": "confidence_mean",
+            "std": "confidence_std",
+            "min": "confidence_min",
+            "max": "confidence_max",
+            "count": "confidence_rounds",
+        }
+    )
+    stat["confidence_range"] = stat["confidence_max"] - stat["confidence_min"]
+    stat["confidence_std"] = stat["confidence_std"].fillna(0.0)
+
+    work_sorted = work.sort_values(["subject_id", "round_t"], kind="stable")
+    final_q = work_sorted.groupby("subject_id", dropna=False).tail(1)[["subject_id", "Q_t_ai"]]
+    final_q = final_q.rename(columns={"Q_t_ai": "confidence_final"})
+
+    out = stat.merge(final_q, on="subject_id", how="left")
+    out = ensure_columns(out, cols)
+    return out[cols].copy()
+
+
 def _build_subject_level_rowset(
     folder: Path,
     selection: RunSelection,
     inferred_meta: dict[str, Any],
     final_df: pd.DataFrame,
     mechanism_df: pd.DataFrame,
+    confidence_df: pd.DataFrame,
+    prior_threshold_override: float | None = None,
 ) -> pd.DataFrame:
     subject_ids: set[int] = set()
     for df in [final_df, mechanism_df]:
@@ -184,7 +227,14 @@ def _build_subject_level_rowset(
     final_pick = final_df.copy()
     mechanism_pick = mechanism_df.copy()
 
-    keep_final = ["subject_id", "decision_round", "prior_group", "scenario_name", "experiment_mode"]
+    keep_final = [
+        "subject_id",
+        "decision_round",
+        "prior_group",
+        "prior_certainty_score",
+        "scenario_name",
+        "experiment_mode",
+    ]
     keep_mech = [
         "subject_id",
         "attention_shift",
@@ -193,6 +243,7 @@ def _build_subject_level_rowset(
         "decision_round",
         "final_alignment_to_ai",
         "prior_group",
+        "prior_certainty_score",
         "scenario_name",
         "experiment_mode",
     ]
@@ -212,8 +263,18 @@ def _build_subject_level_rowset(
 
     out = base.merge(final_pick, on="subject_id", how="left", suffixes=("", "_final"))
     out = out.merge(mechanism_pick, on="subject_id", how="left", suffixes=("", "_mech"))
+    if not confidence_df.empty:
+        conf = confidence_df.copy()
+        conf["subject_id"] = pd.to_numeric(conf["subject_id"], errors="coerce").astype("Int64")
+        conf = conf.dropna(subset=["subject_id"]).copy()
+        conf["subject_id"] = conf["subject_id"].astype(int)
+        conf = conf.drop_duplicates(subset=["subject_id"], keep="last")
+        out = out.merge(conf, on="subject_id", how="left")
 
     out["prior_group"] = out["prior_group"].combine_first(out.get("prior_group_mech"))
+    out["prior_certainty_score"] = out["prior_certainty_score"].combine_first(
+        out.get("prior_certainty_score_mech")
+    )
     out["scenario_name"] = out["scenario_name"].combine_first(out.get("scenario_name_mech"))
     out["experiment_mode"] = out["experiment_mode"].combine_first(out.get("experiment_mode_mech"))
     out["decision_round"] = out["decision_round"].combine_first(out.get("decision_round_mech"))
@@ -235,21 +296,31 @@ def _build_subject_level_rowset(
     out["feedback_mode"] = inferred_meta.get("feedback_mode") or TARGET_FEEDBACK_MODE
     out["uncertainty_mode"] = inferred_meta.get("uncertainty_mode") or TARGET_UNCERTAINTY_MODE
     out["source_folder"] = str(folder)
-    out["prior_group"] = out["prior_group"].fillna("unknown")
+    if prior_threshold_override is not None:
+        threshold = float(prior_threshold_override)
+        out["prior_certainty_score"] = pd.to_numeric(out["prior_certainty_score"], errors="coerce")
+        out["prior_group"] = np.where(
+            out["prior_certainty_score"].notna() & (out["prior_certainty_score"] >= threshold),
+            "strong_prior",
+            np.where(out["prior_certainty_score"].notna(), "weak_prior", "unknown"),
+        )
+    else:
+        out["prior_group"] = out["prior_group"].fillna("unknown")
     scenario_name_fallback = np.where(
         out["scenario_group"] == "high_conflict", "wellbeing_high_conflict", "wellbeing_default"
     )
     out["scenario_name"] = out["scenario_name"].where(out["scenario_name"].notna(), scenario_name_fallback)
 
-    out = ensure_columns(out, BASE_COLUMNS + METRIC_COLUMNS)
-    out = _safe_numeric(out, METRIC_COLUMNS)
-    keep_cols = BASE_COLUMNS + METRIC_COLUMNS
+    out = ensure_columns(out, BASE_COLUMNS + METRIC_COLUMNS + CONFIDENCE_COLUMNS)
+    out = _safe_numeric(out, METRIC_COLUMNS + CONFIDENCE_COLUMNS)
+    keep_cols = BASE_COLUMNS + METRIC_COLUMNS + CONFIDENCE_COLUMNS
     return out[keep_cols].copy()
 
 
 def load_and_merge_runs(
     selections: list[RunSelection],
     enforce_engineer_way: bool = True,
+    prior_threshold_override: float | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
     warnings: list[str] = []
     all_subject_rows: list[pd.DataFrame] = []
@@ -270,6 +341,7 @@ def load_and_merge_runs(
         trajectory_df = safe_read_csv(trajectory_path) if trajectory_path.exists() else pd.DataFrame()
         ai_df = safe_read_csv(ai_path) if ai_path.exists() else pd.DataFrame()
         _ = _read_config_used(config_path)
+        confidence_df = _build_confidence_subject_rowset(ai_df)
 
         missing_files = []
         for p in [final_path, mechanism_path, trajectory_path, ai_path, config_path]:
@@ -296,6 +368,8 @@ def load_and_merge_runs(
             inferred_meta=meta,
             final_df=final_df,
             mechanism_df=mechanism_df,
+            confidence_df=confidence_df,
+            prior_threshold_override=prior_threshold_override,
         )
         if subject_df.empty:
             warnings.append(f"[run {idx}] no subject-level rows available after merge: {folder}")

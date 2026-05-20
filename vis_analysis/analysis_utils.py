@@ -18,6 +18,16 @@ METRIC_COLUMNS = [
     "final_alignment_to_ai",
 ]
 
+CONFIDENCE_COLUMNS = [
+    "confidence_mean",
+    "confidence_std",
+    "confidence_final",
+    "confidence_min",
+    "confidence_max",
+    "confidence_range",
+    "confidence_rounds",
+]
+
 BASE_COLUMNS = [
     "scenario_name",
     "scenario_group",
@@ -129,26 +139,38 @@ def _summary_for_metric(df: pd.DataFrame, metric: str) -> pd.DataFrame:
     return grouped.rename(columns=rename_map)
 
 
-def build_main_results_summary(subject_df: pd.DataFrame) -> pd.DataFrame:
+def _sort_key(series: pd.Series) -> pd.Series:
+    return series.map(
+        {
+            "low_conflict": 0,
+            "high_conflict": 1,
+            "human_only": 0,
+            "attention_only": 1,
+            "evaluation_only": 2,
+            "full_ai": 3,
+            "weak_prior": 0,
+            "strong_prior": 1,
+            "unknown": 2,
+        }
+    ).fillna(99)
+
+
+def build_grouped_summary(subject_df: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
     key_cols = ["scenario_group", "experiment_mode", "prior_group"]
     summary = subject_df[key_cols].drop_duplicates().copy()
-    for metric in METRIC_COLUMNS:
+    for metric in metrics:
         part = _summary_for_metric(subject_df, metric)
         summary = summary.merge(part, on=key_cols, how="left")
     summary = summary.sort_values(
         by=["scenario_group", "experiment_mode", "prior_group"],
-        key=lambda s: s.map(
-            {
-                "low_conflict": 0,
-                "high_conflict": 1,
-                "human_only": 0,
-                "attention_only": 1,
-                "evaluation_only": 2,
-                "full_ai": 3,
-                "weak_prior": 0,
-                "strong_prior": 1,
-                "unknown": 2,
-            }
-        ).fillna(99),
+        key=_sort_key,
     )
     return summary.reset_index(drop=True)
+
+
+def build_main_results_summary(subject_df: pd.DataFrame) -> pd.DataFrame:
+    return build_grouped_summary(subject_df, METRIC_COLUMNS)
+
+
+def build_confidence_summary(subject_df: pd.DataFrame) -> pd.DataFrame:
+    return build_grouped_summary(subject_df, CONFIDENCE_COLUMNS)
