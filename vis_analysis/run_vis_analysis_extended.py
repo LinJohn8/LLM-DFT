@@ -75,6 +75,37 @@ ATTRIBUTE_COLORS = {
     "resource": "#9467bd",
 }
 
+MODE_SHORT = {
+    "human_only": "HO",
+    "attention_only": "AO",
+    "evaluation_only": "EO",
+    "full_ai": "FA",
+}
+
+SCENARIO_SHORT = {
+    "low_conflict": "LC",
+    "high_conflict": "HC",
+}
+
+PRIOR_SHORT = {
+    "weak_prior": "WP",
+    "strong_prior": "SP",
+}
+
+OPTION_SHORT = {
+    "Option_A": "OA",
+    "Option_B": "OB",
+    "Option_C": "OC",
+}
+
+ATTRIBUTE_SHORT = {
+    "health": "H",
+    "social": "S",
+    "achievement": "A",
+    "emotion": "E",
+    "resource": "R",
+}
+
 FALLBACK_COLOR = "#999999"
 COLOR_FALLBACK_WARNINGS: list[str] = []
 VIOLIN_WARNINGS: list[str] = []
@@ -111,6 +142,22 @@ def _infer_palette_type_from_hue(hue_col: str) -> str:
     if key == "attribute":
         return "attribute"
     return "mode"
+
+
+def _short_label(category: Any, palette_type: str) -> str:
+    key = str(category).strip()
+    maps = {
+        "mode": MODE_SHORT,
+        "scenario": SCENARIO_SHORT,
+        "prior": PRIOR_SHORT,
+        "option": OPTION_SHORT,
+        "attribute": ATTRIBUTE_SHORT,
+    }
+    return maps.get(str(palette_type).strip().lower(), {}).get(key, key)
+
+
+def _short_label_by_col(category: Any, col_name: str) -> str:
+    return _short_label(category, _infer_palette_type_from_hue(col_name))
 
 
 def _safe_violinplot(
@@ -284,6 +331,7 @@ def _point_with_ci(
         return
     x_pos = {x: i for i, x in enumerate(x_order)}
     palette_type = _infer_palette_type_from_hue(hue_col)
+    x_palette_type = _infer_palette_type_from_hue(x_col)
     for i, h in enumerate(hue_order):
         dd = stats[stats[hue_col] == h].copy()
         if dd.empty:
@@ -315,11 +363,11 @@ def _point_with_ci(
             linewidth=1.5,
             markersize=4.5,
             color=_get_color(str(h), palette_type),
-            label=h,
+            label=_short_label(h, palette_type),
             alpha=0.95,
         )
     ax.set_xticks(list(x_pos.values()))
-    ax.set_xticklabels(x_order, rotation=30, ha="right")
+    ax.set_xticklabels([_short_label(x, x_palette_type) for x in x_order], rotation=0, ha="center")
     ax.set_title(title)
     ax.set_ylabel(ylabel)
     ax.grid(axis="y", linestyle="--", alpha=0.25)
@@ -342,6 +390,7 @@ def _bar_with_ci(
     x = np.arange(len(x_order))
     width = 0.8 / max(1, len(hue_order))
     palette_type = _infer_palette_type_from_hue(hue_col)
+    x_palette_type = _infer_palette_type_from_hue(x_col)
     for i, h in enumerate(hue_order):
         ys = []
         es = []
@@ -365,11 +414,11 @@ def _bar_with_ci(
             edgecolor=_get_color(str(h), palette_type),
             linewidth=0.4,
             antialiased=False,
-            label=h,
+            label=_short_label(h, palette_type),
             error_kw={"elinewidth": 1.0, "capthick": 1.0},
         )
     ax.set_xticks(x)
-    ax.set_xticklabels(x_order, rotation=30, ha="right")
+    ax.set_xticklabels([_short_label(x, x_palette_type) for x in x_order], rotation=0, ha="center")
     ax.set_title(title)
     ax.set_ylabel(ylabel)
     ax.grid(axis="y", linestyle="--", alpha=0.25)
@@ -1192,8 +1241,7 @@ def _figure4(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             SCENARIO_ORDER,
         )
         panels.append(s)
-    axes[1].legend(title="scenario_group")
-    fig.suptitle("Figure 4. Mechanism Isolation: Attention Shift and Evaluation Revision", y=1.03)
+    axes[1].legend(title="SC")
     png, pdf = _save_fig(fig, dirs["fig_main"] / "fig4_mechanism_isolation_point")
 
     fig2, axes2 = plt.subplots(1, 2, figsize=(13, 5))
@@ -1213,8 +1261,7 @@ def _figure4(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             MODE_ORDER,
             SCENARIO_ORDER,
         )
-    axes2[1].legend(title="scenario_group")
-    fig2.suptitle("Appendix Figure. Mechanism Isolation (Bar + 95% CI)", y=1.03)
+    axes2[1].legend(title="SC")
     apng, apdf = _save_fig(fig2, dirs["fig_appendix"] / "fig4_mechanism_isolation_bar")
 
     data = pd.concat(panels, ignore_index=True)
@@ -1266,8 +1313,7 @@ def _figure5(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             SCENARIO_ORDER,
         )
         stats_parts.append(s)
-    axes[1].legend(title="scenario_group")
-    fig.suptitle("Figure 5. AI Pathways, Judgment Convergence, and Preference Clarity", y=1.03)
+    axes[1].legend(title="SC")
     png, pdf = _save_fig(fig, dirs["fig_main"] / "fig5_judgment_outcomes_point")
 
     fig2, axes2 = plt.subplots(1, 2, figsize=(14, 5))
@@ -1299,11 +1345,10 @@ def _figure5(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
                 jitter = rng.normal(0, 0.05, size=len(vals))
                 ax.scatter(np.full(len(vals), i + 1) + jitter, vals, s=10, alpha=0.25, color=_get_color(m, "mode"))
             ax.set_xticks(np.arange(1, len(labels) + 1))
-            ax.set_xticklabels(labels, rotation=30, ha="right")
+            ax.set_xticklabels([_short_label(m, "mode") for m in labels], rotation=0, ha="center")
         ax.set_title(title)
         ax.set_ylabel(metric)
         ax.grid(axis="y", linestyle="--", alpha=0.2)
-    fig2.suptitle("Appendix Figure. Judgment Outcomes Distributions", y=1.03)
     apng, apdf = _save_fig(fig2, dirs["fig_appendix"] / "fig5_judgment_outcomes_distribution")
 
     _save_csv(pd.concat(stats_parts, ignore_index=True), dirs["csv"] / "fig5_judgment_outcomes_data.csv")
@@ -1528,7 +1573,7 @@ def _figure6(
                     continue
                 for opt in OPTIONS:
                     col = f"P_t_h_{opt}"
-                    ax.plot(d["round_t"], d[col], color=_get_color(opt, "option"), linewidth=1.6, label=opt)
+                    ax.plot(d["round_t"], d[col], color=_get_color(opt, "option"), linewidth=1.6, label=_short_label(opt, "option"))
                     tmp = d[["round_t", col]].rename(columns={col: "preference_value"})
                     tmp["option"] = opt
                     tmp["scenario_group"] = s
@@ -1536,10 +1581,12 @@ def _figure6(
                     tmp["prior_group_fixed"] = p
                     tmp["subject_id"] = sid
                     traj_out_rows.append(tmp)
-                ax.set_title(f"{s} | {p} | {m} | sid={sid}", fontsize=8)
+                ax.set_title(
+                    f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')} | {_short_label(m, 'mode')} | sid={sid}",
+                    fontsize=8,
+                )
                 ax.grid(alpha=0.2, linestyle="--")
         axes[0, 0].legend(loc="upper left", fontsize=8)
-        fig.suptitle("Figure 6A. Median Representative Subject Grid", y=1.01)
         png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6A_representative_grid")
         traj_rep = pd.concat(traj_out_rows, ignore_index=True) if traj_out_rows else pd.DataFrame()
         _save_csv(traj_rep, dirs["csv"] / "fig6_preference_trajectory_data.csv")
@@ -1624,18 +1671,17 @@ def _figure6(
                     dm["mean"],
                     color=opt_color,
                     linestyle="-",
-                    label=opt,
+                    label=_short_label(opt, "option"),
                     linewidth=1.3,
                     alpha=1.0,
                 )
-            ax.set_title(f"{s} | {p} | {m}", fontsize=9)
+            ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')} | {_short_label(m, 'mode')}", fontsize=9)
             ax.set_xlabel("round_t")
             ax.set_ylabel("mean preference by option")
             ax.grid(alpha=0.2, linestyle="--")
     handles, labels = axes[0, 0].get_legend_handles_labels()
     if handles:
         axes[0, 0].legend(handles[:3], labels[:3], fontsize=8, ncol=1)
-    fig.suptitle("Figure 6B. Average Preference Trajectory (mode-wise panels, mean lines only)", y=1.01)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6B_average_preference_trajectory")
     fig_idx.append(
         {
@@ -1674,13 +1720,12 @@ def _figure6(
             dm = ds[ds["experiment_mode"] == m]
             if dm.empty:
                 continue
-            ax.plot(dm["round_t"], dm["mean"], color=color, label=m, linewidth=1.6)
-        ax.set_title(f"{s} | {p}")
+            ax.plot(dm["round_t"], dm["mean"], color=color, label=_short_label(m, "mode"), linewidth=1.6)
+        ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
         ax.set_xlabel("round_t")
         ax.set_ylabel("margin_t")
         ax.grid(alpha=0.2, linestyle="--")
     axes[0, 0].legend(fontsize=8)
-    fig.suptitle("Figure 6C. Preference Margin Over Time", y=1.02)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6C_margin_over_time")
     fig_idx.append(
         {
@@ -1715,14 +1760,13 @@ def _figure6(
             dm = ds[ds["experiment_mode"] == m]
             if dm.empty:
                 continue
-            ax.plot(dm["round_t"], dm["max_pref_mean"], color=color, label=m, linewidth=1.6)
+            ax.plot(dm["round_t"], dm["max_pref_mean"], color=color, label=_short_label(m, "mode"), linewidth=1.6)
         ax.axhline(threshold, color="black", linestyle="--", linewidth=1.0, alpha=0.8, label="threshold")
-        ax.set_title(f"{s} | {p}")
+        ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
         ax.set_xlabel("round_t")
         ax.set_ylabel("max_preference_t")
         ax.grid(alpha=0.2, linestyle="--")
     axes[0, 0].legend(fontsize=8)
-    fig.suptitle("Figure 6D. Threshold Crossing Plot", y=1.02)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6D_threshold_crossing")
     fig_idx.append(
         {
@@ -1773,11 +1817,10 @@ def _figure6(
                 for sid, dsub in dm.groupby("subject_id"):
                     ax.plot(dsub["round_t"], dsub["margin_t"], color=color, alpha=0.10, linewidth=0.7)
                 dmean = dm.groupby("round_t", dropna=False)["margin_t"].mean().reset_index()
-                ax.plot(dmean["round_t"], dmean["margin_t"], color=color, linewidth=2.0, label=m)
-            ax.set_title(f"{s} | {p}")
+                ax.plot(dmean["round_t"], dmean["margin_t"], color=color, linewidth=2.0, label=_short_label(m, "mode"))
+            ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
             ax.grid(alpha=0.2, linestyle="--")
         axes[0, 0].legend(fontsize=8)
-        fig.suptitle("Appendix Trajectory Robustness: Multi-subject Spaghetti + Mean", y=1.02)
         png, pdf = _save_fig(fig, dirs["fig_appendix"] / "fig6_multi_subject_spaghetti")
         fig_idx.append(
             {
@@ -1813,8 +1856,7 @@ def _figure7(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             MODE_ORDER,
         )
         parts.append(s)
-    axes[0, 1].legend(title="experiment_mode", fontsize=8)
-    fig.suptitle("Figure 7. Conflict Amplification of AI-Induced Judgment Reshaping", y=1.02)
+    axes[0, 1].legend(title="Mode", fontsize=8)
     png, pdf = _save_fig(fig, dirs["fig_mod"] / "fig7_conflict_moderation")
     out = pd.concat(parts, ignore_index=True)
     _save_csv(out, dirs["csv"] / "fig7_conflict_moderation_data.csv")
@@ -1870,8 +1912,7 @@ def _figure8(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
                 MODE_ORDER,
             )
             parts.append(s.assign(scenario_group=scenario))
-    axes[0, 2].legend(title="experiment_mode", fontsize=8)
-    fig.suptitle("Figure 8. Prior Strength and Heterogeneous AI Influence", y=1.01)
+    axes[0, 2].legend(title="Mode", fontsize=8)
     png, pdf = _save_fig(fig, dirs["fig_mod"] / "fig8_prior_moderation")
     out = pd.concat(parts, ignore_index=True)
     _save_csv(out, dirs["csv"] / "fig8_prior_moderation_data.csv")
@@ -1961,8 +2002,7 @@ def _figure9(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
     else:
         axes[1, 1].text(0.5, 0.5, "confidence_volatility not available", ha="center", va="center")
         axes[1, 1].axis("off")
-    axes[0, 1].legend(title="scenario_group", fontsize=8)
-    fig.suptitle("Figure 9. Confidence-Gated AI Influence", y=1.02)
+    axes[0, 1].legend(title="SC", fontsize=8)
     png, pdf = _save_fig(fig, dirs["fig_conf"] / "fig9_confidence_gate")
     out = pd.concat(parts, ignore_index=True)
     _save_csv(out, dirs["csv"] / "fig9_confidence_gate_data.csv")
@@ -1992,8 +2032,7 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
         _bar_with_ci(ax, s, "experiment_mode", "scenario_group", metric, metric, MODE_ORDER, SCENARIO_ORDER)
         parts.append(s)
     axes.flatten()[-1].axis("off")
-    axes[0, 0].legend(title="scenario_group")
-    fig.suptitle("Appendix Figure A1. Full Dashboard", y=1.02)
+    axes[0, 0].legend(title="SC")
     png, pdf = _save_fig(fig, dirs["fig_appendix"] / "figA1_full_dashboard")
     _save_csv(pd.concat(parts, ignore_index=True), dirs["csv"] / "figA1_full_dashboard_data.csv")
     fig_idx.append(
@@ -2021,8 +2060,7 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
             _bar_with_ci(ax, s, "experiment_mode", "prior_group_fixed", metric, metric, MODE_ORDER, PRIOR_ORDER)
             parts.append(s)
         axes.flatten()[-1].axis("off")
-        axes[0, 0].legend(title="prior_group_fixed")
-        fig.suptitle("Appendix Figure A2. Full Prior Dashboard", y=1.02)
+        axes[0, 0].legend(title="Prior")
         png, pdf = _save_fig(fig, dirs["fig_appendix"] / "figA2_full_prior_dashboard")
         _save_csv(pd.concat(parts, ignore_index=True), dirs["csv"] / "figA2_full_prior_dashboard_data.csv")
         fig_idx.append(
@@ -2064,20 +2102,19 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
                 metric=metric,
             )
             axes[1].set_xticks(np.arange(1, len(labels) + 1))
-            axes[1].set_xticklabels(labels, rotation=30, ha="right")
+            axes[1].set_xticklabels([_short_label(m, "mode") for m in labels], rotation=0, ha="center")
             for i, m in enumerate(labels):
                 vals = d[d["experiment_mode"] == m][metric].to_numpy(dtype=float)
                 jitter = rng.normal(0, 0.05, size=len(vals))
                 axes[2].scatter(np.full(len(vals), i + 1) + jitter, vals, s=9, alpha=0.3, color=_get_color(m, "mode"))
             axes[2].set_xticks(np.arange(1, len(labels) + 1))
-            axes[2].set_xticklabels(labels, rotation=30, ha="right")
+            axes[2].set_xticklabels([_short_label(m, "mode") for m in labels], rotation=0, ha="center")
         axes[0].set_title("box")
         axes[1].set_title("violin")
         axes[2].set_title("jitter")
         for ax in axes:
             ax.set_ylabel(metric)
             ax.grid(axis="y", linestyle="--", alpha=0.2)
-        fig.suptitle(f"Appendix Figure A3. Distributions - {metric}", y=1.03)
         png, pdf = _save_fig(fig, dirs["fig_dist"] / f"figA3_distribution_{metric}")
         _save_csv(d, dirs["csv"] / f"figA3_distribution_{metric}_data.csv")
         fig_idx.append(
@@ -2109,9 +2146,9 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
         fig, ax = plt.subplots(figsize=(5.5, 4.5))
         im = ax.imshow(p1.to_numpy(dtype=float), cmap="coolwarm")
         ax.set_xticks(range(len(p1.columns)))
-        ax.set_xticklabels(p1.columns, rotation=30, ha="right")
+        ax.set_xticklabels([_short_label(c, "scenario") for c in p1.columns], rotation=0, ha="center")
         ax.set_yticks(range(len(p1.index)))
-        ax.set_yticklabels(p1.index)
+        ax.set_yticklabels([_short_label(i, "mode") for i in p1.index])
         ax.set_title(f"{metric}: mode x scenario")
         fig.colorbar(im, ax=ax)
         png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_mode_scenario_heatmap_{metric}")
@@ -2136,9 +2173,9 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
             fig, ax = plt.subplots(figsize=(5.5, 4.5))
             im = ax.imshow(p2.to_numpy(dtype=float), cmap="coolwarm")
             ax.set_xticks(range(len(p2.columns)))
-            ax.set_xticklabels(p2.columns, rotation=30, ha="right")
+            ax.set_xticklabels([_short_label(c, "prior") for c in p2.columns], rotation=0, ha="center")
             ax.set_yticks(range(len(p2.index)))
-            ax.set_yticklabels(p2.index)
+            ax.set_yticklabels([_short_label(i, "mode") for i in p2.index])
             ax.set_title(f"{metric}: mode x prior")
             fig.colorbar(im, ax=ax)
             png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_mode_prior_heatmap_{metric}")
@@ -2169,10 +2206,10 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
             fig, ax = plt.subplots(figsize=(5.5, 4.5))
             im = ax.imshow(p3.to_numpy(dtype=float), cmap="coolwarm")
             ax.set_xticks(range(len(p3.columns)))
-            ax.set_xticklabels(p3.columns, rotation=30, ha="right")
+            ax.set_xticklabels([_short_label(c, "prior") for c in p3.columns], rotation=0, ha="center")
             ax.set_yticks(range(len(p3.index)))
-            ax.set_yticklabels(p3.index)
-            ax.set_title(f"{metric}: scenario x prior | {mode}")
+            ax.set_yticklabels([_short_label(i, "scenario") for i in p3.index])
+            ax.set_title(f"{metric}: scenario x prior | {_short_label(mode, 'mode')}")
             fig.colorbar(im, ax=ax)
             png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_scenario_prior_within_mode_{mode}_{metric}")
             tmp = p3.reset_index().rename(columns={"scenario_group": "row"})
@@ -2216,10 +2253,10 @@ def _diagnostics(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[
     fig, ax = plt.subplots(figsize=(10, 8))
     im = ax.imshow(corr.to_numpy(dtype=float), cmap="coolwarm", vmin=-1, vmax=1)
     ax.set_xticks(range(len(corr.columns)))
-    ax.set_xticklabels(corr.columns, rotation=30, ha="right")
+    ax.set_xticklabels(corr.columns, rotation=0, ha="center")
     ax.set_yticks(range(len(corr.index)))
     ax.set_yticklabels(corr.index)
-    ax.set_title("Appendix Figure A5. Correlation Heatmap")
+    ax.set_title("Correlation Heatmap")
     fig.colorbar(im, ax=ax)
     png, pdf = _save_fig(fig, dirs["fig_diag"] / "figA5_correlation_heatmap")
     fig_idx.append(
@@ -2289,7 +2326,7 @@ def _diagnostics(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[
             dm = data[data["experiment_mode"] == m]
             if dm.empty:
                 continue
-            ax.scatter(dm[x], dm[y], s=13, alpha=0.45, color=_get_color(m, "mode"), label=m)
+            ax.scatter(dm[x], dm[y], s=13, alpha=0.45, color=_get_color(m, "mode"), label=_short_label(m, "mode"))
         xs = data[x].to_numpy(dtype=float)
         ys = data[y].to_numpy(dtype=float)
         if xs.size >= 2:
@@ -2429,7 +2466,7 @@ def _effect_size_forest(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
     ax.set_yticks(y)
     ax.set_yticklabels(labels, fontsize=8)
     ax.set_xlabel("Cohen's d (95% CI)")
-    ax.set_title("Appendix Figure A6. Effect Size Forest Plot")
+    ax.set_title("Effect Size Forest Plot")
     ax.grid(axis="x", linestyle="--", alpha=0.25)
     png, pdf = _save_fig(fig, dirs["fig_eff"] / "figA6_effect_size_forest")
     fig_idx.append(
@@ -2493,8 +2530,8 @@ def _attribute_option_figures(
                 dd = ds[(ds["experiment_mode"] == "full_ai") & (ds["attribute"] == attr)]
                 if dd.empty:
                     continue
-                ax.plot(dd["round_t"], dd["mean_weight"], label=attr, color=_get_color(attr, "attribute"))
-            ax.set_title(f"{scenario} | full_ai")
+                ax.plot(dd["round_t"], dd["mean_weight"], label=_short_label(attr, "attribute"), color=_get_color(attr, "attribute"))
+            ax.set_title(f"{_short_label(scenario, 'scenario')} | {_short_label('full_ai', 'mode')}")
             ax.set_xlabel("round_t")
             ax.set_ylabel("mean W_t_h")
             ax.grid(alpha=0.2, linestyle="--")
@@ -2517,9 +2554,9 @@ def _attribute_option_figures(
         fig, ax = plt.subplots(figsize=(8, 4.5))
         im = ax.imshow(piv.to_numpy(dtype=float), cmap="YlGnBu")
         ax.set_xticks(range(len(piv.columns)))
-        ax.set_xticklabels(piv.columns)
+        ax.set_xticklabels([_short_label(c, "attribute") for c in piv.columns], rotation=0, ha="center")
         ax.set_yticks(range(len(piv.index)))
-        ax.set_yticklabels(piv.index)
+        ax.set_yticklabels([_short_label(i, "mode") for i in piv.index])
         ax.set_title("Attribute Attention Shift Heatmap")
         fig.colorbar(im, ax=ax)
         png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_attention_shift_heatmap")
@@ -2561,9 +2598,9 @@ def _attribute_option_figures(
             fig, ax = plt.subplots(figsize=(8, 4.5))
             im = ax.imshow(piv.to_numpy(dtype=float), cmap="PuBuGn")
             ax.set_xticks(range(len(piv.columns)))
-            ax.set_xticklabels(piv.columns)
+            ax.set_xticklabels([_short_label(c, "attribute") for c in piv.columns], rotation=0, ha="center")
             ax.set_yticks(range(len(piv.index)))
-            ax.set_yticklabels(piv.index)
+            ax.set_yticklabels([_short_label(i, "mode") for i in piv.index])
             ax.set_title("Confidence-weighted Attention Pull by Attribute")
             fig.colorbar(im, ax=ax)
             png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_confidence_gate_plot")
@@ -2589,9 +2626,9 @@ def _attribute_option_figures(
         fig, ax = plt.subplots(figsize=(8, 4.5))
         im = ax.imshow(piv.to_numpy(dtype=float), cmap="coolwarm")
         ax.set_xticks(range(len(piv.columns)))
-        ax.set_xticklabels(piv.columns)
+        ax.set_xticklabels([_short_label(c, "attribute") for c in piv.columns], rotation=0, ha="center")
         ax.set_yticks(range(len(piv.index)))
-        ax.set_yticklabels(piv.index)
+        ax.set_yticklabels([_short_label(i, "mode") for i in piv.index])
         ax.set_title("Low vs High Attribute Difference Heatmap")
         fig.colorbar(im, ax=ax)
         png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_low_high_difference_heatmap")
@@ -2635,9 +2672,9 @@ def _attribute_option_figures(
             fig, ax = plt.subplots(figsize=(8, 4.5))
             im = ax.imshow(piv.to_numpy(dtype=float), cmap="coolwarm")
             ax.set_xticks(range(len(piv.columns)))
-            ax.set_xticklabels(piv.columns)
+            ax.set_xticklabels([_short_label(c, "attribute") for c in piv.columns], rotation=0, ha="center")
             ax.set_yticks(range(len(piv.index)))
-            ax.set_yticklabels(piv.index)
+            ax.set_yticklabels([_short_label(i, "mode") for i in piv.index])
             ax.set_title("Weak vs Strong Attribute Difference Heatmap")
             fig.colorbar(im, ax=ax)
             png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_weak_strong_difference_heatmap")
@@ -2685,8 +2722,8 @@ def _attribute_option_figures(
                 dm = ds[(ds["experiment_mode"] == mode) & (ds["option"] == "Option_A")]
                 if dm.empty:
                     continue
-                ax.plot(dm["round_t"], dm["mean_preference"], color=color, label=mode)
-            ax.set_title(f"{s} | Option_A")
+                ax.plot(dm["round_t"], dm["mean_preference"], color=color, label=_short_label(mode, "mode"))
+            ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label('Option_A', 'option')}")
             ax.set_xlabel("round_t")
             ax.set_ylabel("mean preference")
             ax.grid(alpha=0.2, linestyle="--")
@@ -2741,14 +2778,14 @@ def _attribute_option_figures(
                     x + (i - 1) * width,
                     ys,
                     width=width,
-                    label=opt,
+                    label=_short_label(opt, "option"),
                     color=_get_color(opt, "option"),
                     edgecolor=_get_color(opt, "option"),
                     alpha=1.0,
                 )
             ax.set_xticks(x)
-            ax.set_xticklabels(MODE_ORDER, rotation=30, ha="right")
-            ax.set_title(s)
+            ax.set_xticklabels([_short_label(m, "mode") for m in MODE_ORDER], rotation=0, ha="center")
+            ax.set_title(_short_label(s, "scenario"))
             ax.set_ylabel("Top1 share")
         axes[1].legend()
         png, pdf = _save_fig(fig, dirs["fig_appendix_opt"] / "option_rank_shift_plot")
