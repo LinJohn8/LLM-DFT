@@ -10,8 +10,18 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import Normalize, TwoSlopeNorm
 import numpy as np
 import pandas as pd
+
+plt.rcParams.update(
+    {
+        "font.family": "Times New Roman",
+        "font.serif": ["Times New Roman"],
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+    }
+)
 
 try:
     from scipy import stats as scipy_stats
@@ -73,6 +83,23 @@ ATTRIBUTE_COLORS = {
     "achievement": "#2ca02c",
     "emotion": "#d62728",
     "resource": "#9467bd",
+}
+
+ALT_MODE_COLORS = {
+    "human_only": "#5B6C7D",
+    "attention_only": "#C28B45",
+    "evaluation_only": "#5F927A",
+    "full_ai": "#A75D5D",
+}
+
+ALT_SCENARIO_COLORS = {
+    "low_conflict": "#6E8FAF",
+    "high_conflict": "#D49B64",
+}
+
+ALT_PRIOR_COLORS = {
+    "weak_prior": "#708DA6",
+    "strong_prior": "#C69A6D",
 }
 
 MODE_SHORT = {
@@ -158,6 +185,34 @@ def _short_label(category: Any, palette_type: str) -> str:
 
 def _short_label_by_col(category: Any, col_name: str) -> str:
     return _short_label(category, _infer_palette_type_from_hue(col_name))
+
+
+def _pretty_label(text: Any) -> str:
+    raw = str(text).strip()
+    if not raw:
+        return raw
+    pieces = []
+    for part in raw.split(" "):
+        if "_" in part:
+            pieces.append("_".join(token[:1].upper() + token[1:] for token in part.split("_") if token))
+        else:
+            pieces.append(part[:1].upper() + part[1:])
+    return " ".join(pieces)
+
+
+def _pretty_panel_title(text: Any) -> str:
+    raw = str(text).strip()
+    if raw.lower().startswith("panel ") and "." in raw:
+        prefix, rest = raw.split(".", 1)
+        return f"{prefix.strip()}. {_pretty_label(rest.strip())}"
+    return _pretty_label(raw)
+
+
+def _label_metric_axis(ax: Any, xlabel: Any | None = None, ylabel: Any | None = None) -> None:
+    if xlabel is not None:
+        ax.set_xlabel(_pretty_label(xlabel))
+    if ylabel is not None:
+        ax.set_ylabel(_pretty_label(ylabel))
 
 
 def _safe_violinplot(
@@ -368,8 +423,8 @@ def _point_with_ci(
         )
     ax.set_xticks(list(x_pos.values()))
     ax.set_xticklabels([_short_label(x, x_palette_type) for x in x_order], rotation=0, ha="center")
-    ax.set_title(title)
-    ax.set_ylabel(ylabel)
+    ax.set_title(_pretty_panel_title(title))
+    ax.set_ylabel(_pretty_label(ylabel))
     ax.grid(axis="y", linestyle="--", alpha=0.25)
 
 
@@ -419,9 +474,308 @@ def _bar_with_ci(
         )
     ax.set_xticks(x)
     ax.set_xticklabels([_short_label(x, x_palette_type) for x in x_order], rotation=0, ha="center")
-    ax.set_title(title)
-    ax.set_ylabel(ylabel)
+    ax.set_title(_pretty_panel_title(title))
+    ax.set_ylabel(_pretty_label(ylabel))
     ax.grid(axis="y", linestyle="--", alpha=0.25)
+
+
+def _register_fig(
+    fig_idx: list[dict[str, Any]],
+    figure_id: str,
+    title: str,
+    placement: str,
+    question: str,
+    png: Path,
+    pdf: Path,
+    csv: Path,
+    status: str = "generated",
+) -> None:
+    fig_idx.append(
+        {
+            "figure_id": figure_id,
+            "title": title,
+            "placement": placement,
+            "theoretical_question": question,
+            "png": str(png),
+            "pdf": str(pdf),
+            "csv": str(csv),
+            "status": status,
+        }
+    )
+
+
+def _scenario_mode_mean(df: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
+    d = df.copy()
+    for metric in metrics:
+        d[metric] = pd.to_numeric(d[metric], errors="coerce")
+    return (
+        d.groupby(["scenario_group", "experiment_mode"], dropna=False)[metrics]
+        .mean()
+        .reset_index()
+    )
+
+
+def _metric_minmax(values: pd.Series) -> pd.Series:
+    v = pd.to_numeric(values, errors="coerce")
+    lo = v.min()
+    hi = v.max()
+    if not np.isfinite(lo) or not np.isfinite(hi) or abs(float(hi - lo)) <= 1e-12:
+        return pd.Series(np.full(len(v), 0.5), index=v.index)
+    return (v - lo) / (hi - lo)
+
+
+def _draw_annotated_matrix(ax: Any, matrix: pd.DataFrame, cmap: str = "viridis") -> None:
+    arr = matrix.to_numpy(dtype=float)
+    im = ax.imshow(arr, cmap=cmap, aspect="auto")
+    ax.set_xticks(range(len(matrix.columns)))
+    ax.set_xticklabels([str(c) for c in matrix.columns], rotation=0, ha="center")
+    ax.set_yticks(range(len(matrix.index)))
+    ax.set_yticklabels([str(i) for i in matrix.index])
+    for y in range(arr.shape[0]):
+        for x in range(arr.shape[1]):
+            if np.isfinite(arr[y, x]):
+                ax.text(x, y, f"{arr[y, x]:.2f}", ha="center", va="center", fontsize=7, color="white")
+    return im
+
+
+def _horizontal_ci_by_scenario(
+    ax: Any,
+    stats: pd.DataFrame,
+    metric: str,
+    mode_order: list[str] | None = None,
+    scenario_order: list[str] | None = None,
+) -> None:
+    modes = mode_order or MODE_ORDER
+    scenarios = scenario_order or SCENARIO_ORDER
+    y_pos = np.arange(len(modes))
+    offsets = {"low_conflict": -0.13, "high_conflict": 0.13}
+    for scenario in scenarios:
+        ds = stats[(stats["metric"] == metric) & (stats["scenario_group"] == scenario)].copy()
+        xs, ys, xerr_low, xerr_high = [], [], [], []
+        for i, mode in enumerate(modes):
+            row = ds[ds["experiment_mode"] == mode]
+            if row.empty:
+                continue
+            mean = float(row["mean"].iloc[0])
+            xs.append(mean)
+            ys.append(i + offsets.get(scenario, 0.0))
+            xerr_low.append(mean - float(row["ci_low"].iloc[0]))
+            xerr_high.append(float(row["ci_high"].iloc[0]) - mean)
+        if xs:
+            ax.errorbar(
+                xs,
+                ys,
+                xerr=np.vstack([xerr_low, xerr_high]),
+                fmt="o",
+                capsize=3,
+                markersize=5,
+                linewidth=1.2,
+                color=_get_color(scenario, "scenario"),
+                label=_short_label(scenario, "scenario"),
+            )
+    ax.axvline(0, color="#333333", linewidth=0.8, alpha=0.45)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels([_short_label(m, "mode") for m in modes])
+    ax.set_xlabel("Mean With 95% CI")
+    ax.grid(axis="x", linestyle="--", alpha=0.22)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+def _alt_color(category: Any, palette_type: str) -> str:
+    key = str(category).strip()
+    if palette_type == "mode":
+        return ALT_MODE_COLORS.get(key, FALLBACK_COLOR)
+    if palette_type == "scenario":
+        return ALT_SCENARIO_COLORS.get(key, FALLBACK_COLOR)
+    if palette_type == "prior":
+        return ALT_PRIOR_COLORS.get(key, FALLBACK_COLOR)
+    return _get_color(key, palette_type)
+
+
+def _style_alt_ax(ax: Any, grid_axis: str = "x") -> None:
+    ax.set_facecolor("#FBFBF8")
+    if grid_axis != "none":
+        ax.grid(axis=grid_axis, linestyle="-", color="#E6E2D8", linewidth=0.7, alpha=0.75)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#C8C3B8")
+    ax.spines["bottom"].set_color("#C8C3B8")
+    ax.tick_params(colors="#333333", labelsize=8)
+
+
+def _alt_panel_label(
+    ax: Any,
+    label: str,
+    text: str,
+    *,
+    text_fontsize: int = 9,
+    text_fontweight: str = "normal",
+) -> None:
+    ax.text(
+        0.0,
+        1.04,
+        label,
+        transform=ax.transAxes,
+        ha="left",
+        va="bottom",
+        fontsize=10,
+        fontweight="bold",
+        color="#222222",
+    )
+    ax.text(
+        0.22,
+        1.04,
+        text,
+        transform=ax.transAxes,
+        ha="left",
+        va="bottom",
+        fontsize=text_fontsize,
+        fontweight=text_fontweight,
+        color="#333333",
+    )
+
+
+def _scenario_ci_points(
+    ax: Any,
+    stats: pd.DataFrame,
+    metric: str,
+    mode_order: list[str] | None = None,
+    scenario_order: list[str] | None = None,
+    show_ylabels: bool = True,
+    zero_line: bool = True,
+) -> None:
+    modes = mode_order or MODE_ORDER
+    scenarios = scenario_order or SCENARIO_ORDER
+    y_pos = np.arange(len(modes))
+    offsets = {"low_conflict": -0.14, "high_conflict": 0.14}
+    for i, mode in enumerate(modes):
+        ax.axhspan(i - 0.5, i + 0.5, color="#F4F1EA" if i % 2 == 0 else "#FFFFFF", zorder=0)
+    for scenario in scenarios:
+        ds = stats[(stats["metric"] == metric) & (stats["scenario_group"] == scenario)].copy()
+        for i, mode in enumerate(modes):
+            row = ds[ds["experiment_mode"] == mode]
+            if row.empty:
+                continue
+            mean = float(row["mean"].iloc[0])
+            ci_low = float(row["ci_low"].iloc[0])
+            ci_high = float(row["ci_high"].iloc[0])
+            yy = i + offsets.get(scenario, 0.0)
+            ax.plot([ci_low, ci_high], [yy, yy], color=_alt_color(scenario, "scenario"), linewidth=1.4, solid_capstyle="round")
+            ax.scatter(
+                mean,
+                yy,
+                s=34,
+                color=_alt_color(scenario, "scenario"),
+                edgecolor="white",
+                linewidth=0.7,
+                zorder=3,
+                label=_short_label(scenario, "scenario") if i == 0 else "",
+            )
+    if zero_line:
+        ax.axvline(0, color="#2F2F2F", linewidth=0.75, alpha=0.45)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels([_short_label(m, "mode") for m in modes] if show_ylabels else [])
+    ax.invert_yaxis()
+    _style_alt_ax(ax, grid_axis="x")
+
+
+def _add_mode_strip(ax: Any, modes: list[str], orientation: str = "y") -> None:
+    if orientation == "y":
+        for i, mode in enumerate(modes):
+            ax.scatter(
+                -0.035,
+                i,
+                transform=ax.get_yaxis_transform(),
+                s=28,
+                color=_alt_color(mode, "mode"),
+                clip_on=False,
+                linewidth=0,
+            )
+
+
+def _alt_condition_matrix_panel(
+    ax: Any,
+    stats: pd.DataFrame,
+    metric: str,
+    row_order: list[str],
+    col_order: list[str],
+    row_palette: str,
+    col_palette: str,
+    panel_label: str,
+    panel_title: str,
+    cmap_name: str = "cividis",
+) -> Any:
+    d = stats[stats["metric"] == metric].copy()
+    means = pd.to_numeric(d["mean"], errors="coerce")
+    lows = pd.to_numeric(d["ci_low"], errors="coerce")
+    highs = pd.to_numeric(d["ci_high"], errors="coerce")
+    finite = pd.concat([means, lows, highs], ignore_index=True).dropna()
+    if finite.empty:
+        ax.text(0.5, 0.5, "No data", ha="center", va="center", transform=ax.transAxes)
+        ax.axis("off")
+        return None
+    lo = float(finite.min())
+    hi = float(finite.max())
+    if abs(hi - lo) <= 1e-12:
+        lo -= 0.5
+        hi += 0.5
+    if lo < 0 < hi:
+        lim = max(abs(lo), abs(hi))
+        norm = TwoSlopeNorm(vmin=-lim, vcenter=0.0, vmax=lim)
+        cmap = plt.get_cmap("RdBu_r").copy()
+    else:
+        norm = Normalize(vmin=lo, vmax=hi)
+        cmap = plt.get_cmap(cmap_name).copy()
+    cmap.set_bad("#F3F1EC")
+
+    mat = np.full((len(row_order), len(col_order)), np.nan)
+    lookup: dict[tuple[str, str], pd.Series] = {}
+    for i, row_key in enumerate(row_order):
+        for j, col_key in enumerate(col_order):
+            rr = d[(d["experiment_mode"] == row_key) & (d["scenario_group"] == col_key)]
+            if rr.empty and "prior_group_fixed" in d.columns:
+                rr = d[(d["experiment_mode"] == row_key) & (d["prior_group_fixed"] == col_key)]
+            if rr.empty:
+                continue
+            lookup[(row_key, col_key)] = rr.iloc[0]
+            mat[i, j] = float(rr["mean"].iloc[0])
+
+    im = ax.imshow(np.ma.masked_invalid(mat), cmap=cmap, norm=norm, aspect="auto")
+    ax.set_xticks(range(len(col_order)))
+    ax.set_xticklabels([_short_label(c, col_palette) for c in col_order])
+    ax.set_yticks(range(len(row_order)))
+    ax.set_yticklabels([_short_label(r, row_palette) for r in row_order])
+    ax.set_xlim(-0.5, len(col_order) - 0.5)
+    ax.set_ylim(len(row_order) - 0.5, -0.5)
+
+    for i, row_key in enumerate(row_order):
+        for j, col_key in enumerate(col_order):
+            rr = lookup.get((row_key, col_key))
+            if rr is None:
+                ax.text(j, i, "NA", ha="center", va="center", fontsize=7, color="#777777")
+                continue
+            mean = float(rr["mean"])
+            ci_low = float(rr["ci_low"])
+            ci_high = float(rr["ci_high"])
+            x0 = j - 0.36 + 0.72 * float(norm(ci_low))
+            x1 = j - 0.36 + 0.72 * float(norm(ci_high))
+            xm = j - 0.36 + 0.72 * float(norm(mean))
+            ax.plot([x0, x1], [i + 0.27, i + 0.27], color="#222222", linewidth=1.15, solid_capstyle="round")
+            ax.scatter(xm, i + 0.27, s=15, color="#222222", edgecolor="white", linewidth=0.35, zorder=4)
+            text_color = "white" if float(norm(mean)) < 0.45 else "#1F1F1F"
+            ax.text(j, i - 0.10, f"{mean:.2f}", ha="center", va="center", fontsize=8, color=text_color)
+
+    ax.set_xticks(np.arange(-0.5, len(col_order), 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, len(row_order), 1), minor=True)
+    ax.grid(which="minor", color="white", linewidth=1.2)
+    ax.tick_params(which="minor", bottom=False, left=False)
+    ax.tick_params(axis="both", length=0, labelsize=8)
+    _alt_panel_label(ax, panel_label, panel_title)
+    ax.set_facecolor("#FBFBF8")
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    return im
 
 
 def _load_runs(root: Path) -> tuple[list[RunData], list[str]]:
@@ -1220,6 +1574,411 @@ def _table4_prior(subject_df: pd.DataFrame, out_path: Path) -> pd.DataFrame:
     return g
 
 
+def _figure4_alt_matrix(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
+    metrics = ["attention_shift", "evaluation_revision"]
+    out = pd.concat(
+        [_agg_with_ci(subject_df, ["experiment_mode", "scenario_group"], metric) for metric in metrics],
+        ignore_index=True,
+    )
+    csv_path = dirs["csv"] / "fig4_alt_mechanism_matrix_data.csv"
+    _save_csv(out, csv_path)
+    finite = out[["mean", "ci_low", "ci_high"]].apply(pd.to_numeric, errors="coerce").stack().dropna()
+    vmax = max(0.7, float(finite.max())) if not finite.empty else 1.0
+    if vmax <= 1e-12:
+        vmax = 1.0
+    norm = Normalize(vmin=0.0, vmax=vmax)
+    cmap = plt.get_cmap("YlGnBu").copy()
+    fig, axes = plt.subplots(1, 2, figsize=(10.2, 5.0), sharey=True)
+    for ax, scenario, panel in zip(axes, SCENARIO_ORDER, ["Panel A", "Panel B"]):
+        ds = out[out["scenario_group"] == scenario].copy()
+        for i, mode in enumerate(MODE_ORDER):
+            ax.axhspan(i - 0.5, i + 0.5, color="#F5F2EA" if i % 2 == 0 else "#FFFFFF", zorder=0)
+            for j, metric in enumerate(metrics):
+                row = ds[(ds["experiment_mode"] == mode) & (ds["metric"] == metric)]
+                if row.empty:
+                    continue
+                mean = float(row["mean"].iloc[0])
+                ci_width = float(row["ci_high"].iloc[0] - row["ci_low"].iloc[0])
+                size = 210 + 680 * min(max(mean, 0.0) / vmax, 1.0)
+                ring = size + 220 * min(ci_width / max(vmax, 1e-12), 1.0)
+                ax.scatter(j, i, s=ring, facecolors="none", edgecolors="#2D2D2D", linewidths=0.8, alpha=0.45, zorder=2)
+                ax.scatter(j, i, s=size, color=cmap(norm(mean)), edgecolor="white", linewidth=0.75, zorder=3)
+                ax.text(j, i, f"{mean:.2f}", ha="center", va="center", fontsize=8, color="#202020", zorder=4)
+        ax.set_xticks(range(len(metrics)))
+        ax.set_xticklabels([_pretty_label(m) for m in metrics])
+        ax.set_yticks(range(len(MODE_ORDER)))
+        ax.set_yticklabels([_short_label(m, "mode") for m in MODE_ORDER])
+        ax.set_xlim(-0.55, len(metrics) - 0.45)
+        ax.set_ylim(len(MODE_ORDER) - 0.5, -0.5)
+        _alt_panel_label(ax, panel, f"{_short_label(scenario, 'scenario')} Path Activation")
+        _style_alt_ax(ax, grid_axis="none")
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+    fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), ax=axes.ravel().tolist(), fraction=0.035, pad=0.02, label="Mean")
+    png, pdf = _save_fig(fig, dirs["fig_main"] / "fig4_alt_mechanism_matrix")
+    _register_fig(fig_idx, "Figure4_alt_matrix", "Path Activation Bubble Matrix", "main_text", "Path activation matrix with mean encoded by color and CI width by ring size", png, pdf, csv_path)
+
+
+def _figure5_alt_dumbbell(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
+    metrics = ["decision_round", "preference_margin"]
+    out = pd.concat(
+        [_agg_with_ci(subject_df, ["experiment_mode", "scenario_group"], metric) for metric in metrics],
+        ignore_index=True,
+    )
+    csv_path = dirs["csv"] / "fig5_alt_dumbbell_data.csv"
+    _save_csv(out, csv_path)
+    fig, axes = plt.subplots(2, 2, figsize=(11.6, 7.8), sharex=True, sharey=False)
+    for r, scenario in enumerate(SCENARIO_ORDER):
+        for c, metric in enumerate(metrics):
+            ax = axes[r, c]
+            ds_sum = out[(out["scenario_group"] == scenario) & (out["metric"] == metric)].copy()
+            ax.axhline(0, color="#D9D2C5", linewidth=0.7, zorder=0)
+            for i, mode in enumerate(MODE_ORDER):
+                vals = pd.to_numeric(
+                    subject_df.loc[
+                        (subject_df["scenario_group"] == scenario) & (subject_df["experiment_mode"] == mode),
+                        metric,
+                    ],
+                    errors="coerce",
+                ).dropna()
+                if vals.empty:
+                    continue
+                color = _alt_color(mode, "mode")
+                arr = vals.to_numpy(dtype=float)
+                if arr.size >= 2 and float(np.var(arr, ddof=1)) > 1e-12:
+                    violin = ax.violinplot([arr], positions=[i], widths=0.72, showmeans=False, showextrema=False)
+                    for body in violin.get("bodies", []):
+                        body.set_facecolor(color)
+                        body.set_edgecolor("none")
+                        body.set_alpha(0.18)
+                jitter = (((np.arange(arr.size) * 37) % 101) / 100.0 - 0.5) * 0.28
+                ax.scatter(np.full(arr.size, i) + jitter, arr, s=8, color=color, alpha=0.22, linewidth=0, zorder=2)
+                bp = ax.boxplot(
+                    [arr],
+                    positions=[i],
+                    widths=0.28,
+                    patch_artist=True,
+                    showfliers=False,
+                    medianprops={"color": "#2A2A2A", "linewidth": 1.0},
+                    boxprops={"facecolor": "#FFFFFF", "edgecolor": color, "linewidth": 1.0},
+                    whiskerprops={"color": color, "linewidth": 0.9},
+                    capprops={"color": color, "linewidth": 0.9},
+                )
+                for patch in bp.get("boxes", []):
+                    patch.set_alpha(0.82)
+                row = ds_sum[ds_sum["experiment_mode"] == mode]
+                if not row.empty:
+                    mean = float(row["mean"].iloc[0])
+                    low = float(row["ci_low"].iloc[0])
+                    high = float(row["ci_high"].iloc[0])
+                    ax.errorbar(
+                        i,
+                        mean,
+                        yerr=[[mean - low], [high - mean]],
+                        fmt="o",
+                        color="#1F1F1F",
+                        ecolor="#1F1F1F",
+                        elinewidth=1.0,
+                        capsize=2.5,
+                        markersize=4,
+                        zorder=4,
+                    )
+            ax.set_xticks(range(len(MODE_ORDER)))
+            ax.set_xticklabels([_short_label(m, "mode") for m in MODE_ORDER])
+            ax.set_ylabel(_pretty_label(metric))
+            _alt_panel_label(ax, f"Panel {chr(65 + r * len(metrics) + c)}", f"{_short_label(scenario, 'scenario')} | {_pretty_label(metric)}")
+            _style_alt_ax(ax, grid_axis="y")
+    png, pdf = _save_fig(fig, dirs["fig_main"] / "fig5_alt_conflict_dumbbell")
+    _register_fig(fig_idx, "Figure5_alt_dumbbell", "Outcome Raincloud Cards", "main_text", "Subject-level distribution cards with box summaries and mean CIs", png, pdf, csv_path)
+
+
+def _figure7_alt_slope(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
+    metrics = ["attention_shift", "evaluation_revision", "decision_round", "preference_margin"]
+    out = pd.concat(
+        [_agg_with_ci(subject_df, ["scenario_group", "experiment_mode"], metric) for metric in metrics],
+        ignore_index=True,
+    )
+    csv_path = dirs["csv"] / "fig7_alt_slope_data.csv"
+    _save_csv(out, csv_path)
+    fig, axes = plt.subplots(2, 2, figsize=(11.6, 7.4), sharex=True, sharey=True)
+    for ax, metric, panel in zip(axes.flatten(), metrics, ["Panel A", "Panel B", "Panel C", "Panel D"]):
+        ds = out[out["metric"] == metric].copy()
+        finite = ds[["mean", "ci_low", "ci_high"]].apply(pd.to_numeric, errors="coerce").stack().dropna()
+        lo = float(finite.min()) if not finite.empty else 0.0
+        hi = float(finite.max()) if not finite.empty else 1.0
+        if abs(hi - lo) <= 1e-12:
+            hi = lo + 1.0
+        norm = Normalize(vmin=lo, vmax=hi)
+        cmap = plt.get_cmap("YlGnBu").copy()
+        for i, scenario in enumerate(SCENARIO_ORDER):
+            ax.axhspan(i - 0.5, i + 0.5, color="#F5F2EA" if i % 2 == 0 else "#FFFFFF", zorder=0)
+            for j, mode in enumerate(MODE_ORDER):
+                row = ds[(ds["scenario_group"] == scenario) & (ds["experiment_mode"] == mode)]
+                if row.empty:
+                    continue
+                mean = float(row["mean"].iloc[0])
+                low = float(row["ci_low"].iloc[0])
+                high = float(row["ci_high"].iloc[0])
+                ci_width = high - low
+                size = 160 + 560 * float(norm(mean))
+                ring = size + 145 * min(ci_width / max(hi - lo, 1e-12), 1.0)
+                ax.scatter(j, i, s=ring, facecolors="none", edgecolors="#4A4640", linewidths=0.7, alpha=0.42, zorder=2)
+                ax.scatter(j, i, s=size, color=cmap(norm(mean)), edgecolor="white", linewidth=0.75, zorder=3)
+                text_color = "#1F1F1F"
+                ax.text(j, i, f"{mean:.2f}", ha="center", va="center", fontsize=8, color=text_color, zorder=4)
+        ax.set_yticks(range(len(SCENARIO_ORDER)))
+        ax.set_yticklabels([_short_label(s, "scenario") for s in SCENARIO_ORDER])
+        ax.set_xticks(range(len(MODE_ORDER)))
+        ax.set_xticklabels([_short_label(m, "mode") for m in MODE_ORDER])
+        ax.set_xlim(-0.55, len(MODE_ORDER) - 0.45)
+        ax.set_ylim(len(SCENARIO_ORDER) - 0.5, -0.5)
+        _alt_panel_label(ax, panel, _pretty_label(metric))
+        _style_alt_ax(ax, grid_axis="none")
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+    png, pdf = _save_fig(fig, dirs["fig_mod"] / "fig7_alt_conflict_slope")
+    _register_fig(fig_idx, "Figure7_alt_slope", "Conflict Moderation Dot Matrix", "moderation", "Scenario-by-mode value matrix for conflict moderation metrics", png, pdf, csv_path)
+
+
+def _figure8_alt_radar(out: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
+    metrics = ["decision_round", "preference_margin", "final_alignment_to_ai"]
+    base = out[out["metric"].isin(metrics)].copy()
+    if base.empty:
+        return
+    paths = ["attention_only", "evaluation_only", "full_ai"]
+    data = base[
+        base["experiment_mode"].isin(paths) & base["prior_group_fixed"].isin(PRIOR_ORDER)
+    ].copy()
+    if data.empty:
+        return
+    csv_path = dirs["csv"] / "fig8_alt_prior_radar_data.csv"
+    _save_csv(data, csv_path)
+    fig, axes = plt.subplots(2, 3, figsize=(14.4, 8.4), sharex=False, sharey=True)
+    for r, scenario in enumerate(SCENARIO_ORDER):
+        for c, metric in enumerate(metrics):
+            ax = axes[r, c]
+            ds = data[(data["scenario_group"] == scenario) & (data["metric"] == metric)].copy()
+            finite = ds[["mean", "ci_low", "ci_high"]].apply(pd.to_numeric, errors="coerce").stack().dropna()
+            xmin = float(finite.min()) if not finite.empty else 0.0
+            xmax = float(finite.max()) if not finite.empty else 1.0
+            span = max(xmax - xmin, 1e-9)
+            xmin -= 0.12 * span
+            xmax += 0.16 * span
+            for i, mode in enumerate(paths):
+                weak = ds[(ds["experiment_mode"] == mode) & (ds["prior_group_fixed"] == "weak_prior")]
+                strong = ds[(ds["experiment_mode"] == mode) & (ds["prior_group_fixed"] == "strong_prior")]
+                if weak.empty or strong.empty:
+                    continue
+                yy = i
+                color = _alt_color(mode, "mode")
+                wmean = float(weak["mean"].iloc[0])
+                smean = float(strong["mean"].iloc[0])
+                wlow = float(weak["ci_low"].iloc[0])
+                whigh = float(weak["ci_high"].iloc[0])
+                slow = float(strong["ci_low"].iloc[0])
+                shigh = float(strong["ci_high"].iloc[0])
+                ax.plot([wmean, smean], [yy, yy], color=color, linewidth=7.0, solid_capstyle="round", alpha=0.20, zorder=1)
+                ax.errorbar(
+                    wmean,
+                    yy - 0.07,
+                    xerr=[[wmean - wlow], [whigh - wmean]],
+                    fmt="o",
+                    color=_alt_color("weak_prior", "prior"),
+                    ecolor=_alt_color("weak_prior", "prior"),
+                    elinewidth=0.9,
+                    capsize=2.0,
+                    markersize=5.2,
+                    markeredgecolor="white",
+                    markeredgewidth=0.7,
+                    zorder=3,
+                    label="WP" if (r == 0 and c == 0 and i == 0) else "",
+                )
+                ax.errorbar(
+                    smean,
+                    yy + 0.07,
+                    xerr=[[smean - slow], [shigh - smean]],
+                    fmt="o",
+                    color=_alt_color("strong_prior", "prior"),
+                    ecolor=_alt_color("strong_prior", "prior"),
+                    elinewidth=0.9,
+                    capsize=2.0,
+                    markersize=5.2,
+                    markeredgecolor="white",
+                    markeredgewidth=0.7,
+                    zorder=3,
+                    label="SP" if (r == 0 and c == 0 and i == 0) else "",
+                )
+                delta = wmean - smean
+                ax.text(xmax, yy, f"Δ {delta:.2f}", ha="right", va="center", fontsize=7, color="#5E5A52")
+            ax.set_yticks(np.arange(len(paths)))
+            ax.set_yticklabels([_short_label(p, "mode") for p in paths])
+            ax.invert_yaxis()
+            ax.set_xlim(xmin, xmax)
+            ax.set_xlabel(_pretty_label(metric))
+            _alt_panel_label(ax, f"Panel {chr(65 + r * len(metrics) + c)}", f"{_short_label(scenario, 'scenario')} | {_pretty_label(metric)}")
+            _style_alt_ax(ax, grid_axis="x")
+            ax.text(0.98, -0.25, "Δ = weak - strong", transform=ax.transAxes, ha="right", va="top", fontsize=7, color="#6A655D")
+    fig.subplots_adjust(hspace=0.42, wspace=0.25)
+    axes[0, 0].legend(title="Prior", fontsize=8, frameon=False, loc="lower right")
+    png, pdf = _save_fig(fig, dirs["fig_mod"] / "fig8_alt_prior_radar")
+    _register_fig(fig_idx, "Figure8_alt_radar", "Prior Paired Dumbbell Matrix", "moderation", "Weak-strong paired prior comparison by AI path, outcome, and scenario", png, pdf, csv_path)
+
+
+def _figure9_alt_bubble(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
+    need = ["mean_ai_confidence", "confidence_weighted_attention_pull", "confidence_uncertainty_component"]
+    if any(c not in subject_df.columns for c in need):
+        return
+    metrics = ["mean_ai_confidence", "confidence_weighted_attention_pull", "confidence_uncertainty_component"]
+    if "confidence_volatility" in subject_df.columns:
+        metrics.append("confidence_volatility")
+    parts = []
+    for metric in metrics:
+        d = subject_df[subject_df["experiment_mode"] != "human_only"].copy()
+        if metric == "confidence_weighted_attention_pull":
+            d = d[d["experiment_mode"].isin(["attention_only", "full_ai"])].copy()
+        parts.append(_agg_with_ci(d, ["experiment_mode", "scenario_group"], metric))
+    g = pd.concat(parts, ignore_index=True)
+    csv_path = dirs["csv"] / "fig9_alt_confidence_bubble_data.csv"
+    _save_csv(g, csv_path)
+    plot_modes = MODE_ORDER[1:]
+    fig, ax = plt.subplots(figsize=(9.6, 6.4))
+    y_order = metrics
+    offsets = {"low_conflict": -0.14, "high_conflict": 0.14}
+    for i, metric in enumerate(y_order):
+        dm_metric = g[g["metric"] == metric].copy()
+        finite = dm_metric[["mean", "ci_low", "ci_high"]].apply(pd.to_numeric, errors="coerce").stack().dropna()
+        hi = max(float(finite.max()), 1e-12) if not finite.empty else 1.0
+        ax.axhspan(i - 0.5, i + 0.5, color="#F4F1EA" if i % 2 == 0 else "#FFFFFF", zorder=0)
+        for j, mode in enumerate(plot_modes):
+            cell_left = j - 0.36
+            for scenario in SCENARIO_ORDER:
+                row = g[(g["metric"] == metric) & (g["experiment_mode"] == mode) & (g["scenario_group"] == scenario)]
+                if row.empty:
+                    continue
+                mean = float(row["mean"].iloc[0])
+                low = float(row["ci_low"].iloc[0])
+                high = float(row["ci_high"].iloc[0])
+                yy = i + offsets[scenario]
+                color = _alt_color(scenario, "scenario")
+                width = 0.70 * min(max(mean / hi, 0.0), 1.0)
+                low_x = cell_left + 0.70 * min(max(low / hi, 0.0), 1.0)
+                high_x = cell_left + 0.70 * min(max(high / hi, 0.0), 1.0)
+                end_x = cell_left + width
+                ax.plot([cell_left, end_x], [yy, yy], color=color, linewidth=5.8, solid_capstyle="round", alpha=0.74, zorder=2)
+                ax.plot([low_x, high_x], [yy, yy], color="#2D2D2D", linewidth=0.8, alpha=0.55, zorder=3)
+                ax.scatter(end_x, yy, s=24, color=color, edgecolor="white", linewidth=0.6, zorder=4)
+                ax.text(j + 0.42, yy, f"{mean:.2f}", ha="right", va="center", fontsize=7, color="#2A2A2A")
+            ax.vlines([j - 0.42, j + 0.42], i - 0.42, i + 0.42, color="#E1DCD0", linewidth=0.6, zorder=1)
+    ax.set_xticks(range(len(plot_modes)))
+    ax.set_xticklabels([_short_label(m, "mode") for m in plot_modes])
+    ax.set_yticks(range(len(y_order)))
+    ax.set_yticklabels([_pretty_label(m) for m in y_order])
+    ax.set_xlim(-0.55, len(plot_modes) - 0.45)
+    ax.set_ylim(len(y_order) - 0.5, -0.5)
+    _alt_panel_label(ax, "Panel A", "Confidence Gate Diagnostic Matrix", text_fontsize=10, text_fontweight="bold")
+    _style_alt_ax(ax, grid_axis="none")
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    handles = [
+        plt.Line2D([0], [0], marker="o", linestyle="", color=_alt_color(s, "scenario"), markerfacecolor="none", label=_short_label(s, "scenario"))
+        for s in SCENARIO_ORDER
+    ]
+    ax.legend(
+        handles=handles,
+        title="Scenario",
+        fontsize=8,
+        frameon=False,
+        loc="upper left",
+        bbox_to_anchor=(1.02, 1.0),
+        borderaxespad=0.0,
+    )
+    png, pdf = _save_fig(fig, dirs["fig_conf"] / "fig9_alt_confidence_bubble")
+    _register_fig(fig_idx, "Figure9_alt_bubble", "Confidence Gate Microbar Matrix", "confidence", "Metric-by-mode confidence diagnostic matrix with within-row microbars and CI markers", png, pdf, csv_path)
+
+
+def _figure6c_alt_heatmap(g2: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
+    data = g2.copy()
+    csv_path = dirs["csv"] / "fig6C_alt_margin_heatmap_data.csv"
+    _save_csv(data, csv_path)
+    x_cap = 200.0
+    fig, axes = plt.subplots(2, 2, figsize=(14, 9), sharex=True, sharey=True)
+    for ax, (s, p) in zip(axes.flatten(), [(s, p) for s in SCENARIO_ORDER for p in PRIOR_ORDER]):
+        ds = data[(data["scenario_group"] == s) & (data["prior_group_fixed"] == p)]
+        for m in MODE_ORDER:
+            dm = ds[ds["experiment_mode"] == m].sort_values("round_t")
+            if dm.empty:
+                continue
+            x = pd.to_numeric(dm["round_t"], errors="coerce").to_numpy(dtype=float)
+            y = pd.to_numeric(dm["mean"], errors="coerce").to_numpy(dtype=float)
+            low = pd.to_numeric(dm["ci_low"], errors="coerce").to_numpy(dtype=float)
+            high = pd.to_numeric(dm["ci_high"], errors="coerce").to_numpy(dtype=float)
+            color = _alt_color(m, "mode")
+            is_key = m in {"evaluation_only", "full_ai"}
+            ax.plot(x, y, color=color, linewidth=2.2 if is_key else 1.1, alpha=0.98 if is_key else 0.36, label=_short_label(m, "mode"), zorder=3 if is_key else 2)
+            band_scale = 0.42
+            low_vis = y - (y - low) * band_scale
+            high_vis = y + (high - y) * band_scale
+            ax.fill_between(x, low_vis, high_vis, color=color, alpha=0.10 if is_key else 0.035, linewidth=0, zorder=1)
+        ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
+        _label_metric_axis(ax, "round_t", "experiment_mode")
+        ax.set_ylabel("Margin_T")
+        ax.set_xlim(0, x_cap)
+        ax.set_ylim(0, 1.0)
+        _style_alt_ax(ax, grid_axis="y")
+    axes[0, 0].legend(title="Mode", fontsize=8, frameon=False)
+    png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6C_alt_margin_heatmap")
+    _register_fig(fig_idx, "Figure6C_alt_heatmap", "Margin Trajectory With CI", "trajectories", "Mean preference margin trajectory with uncertainty bands", png, pdf, csv_path)
+
+
+def _figure6d_alt_threshold_heatmap(tt: pd.DataFrame, threshold: float, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
+    work = tt[["scenario_group", "experiment_mode", "prior_group_fixed", "subject_id", "round_t", "max_preference_current"]].copy()
+    work["round_t"] = pd.to_numeric(work["round_t"], errors="coerce")
+    work["max_preference_current"] = pd.to_numeric(work["max_preference_current"], errors="coerce")
+    max_round = int(work["round_t"].max()) if work["round_t"].notna().any() else 0
+    x_cap = min(200, max_round) if max_round > 0 else 200
+    data = (
+        work.groupby(["scenario_group", "experiment_mode", "prior_group_fixed", "round_t"], dropna=False)["max_preference_current"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .rename(columns={"std": "sd", "count": "n"})
+    )
+    data["se"] = data["sd"] / np.sqrt(data["n"].clip(lower=1))
+    data["ci_low"] = data["mean"] - 1.96 * data["se"]
+    data["ci_high"] = data["mean"] + 1.96 * data["se"]
+    data["metric"] = "max_preference_current"
+    csv_path = dirs["csv"] / "fig6D_alt_threshold_gap_heatmap_data.csv"
+    _save_csv(data, csv_path)
+    fig, axes = plt.subplots(2, 2, figsize=(14, 9), sharex=True, sharey=True)
+    for ax, (s, p) in zip(axes.flatten(), [(s, p) for s in SCENARIO_ORDER for p in PRIOR_ORDER]):
+        ds = data[(data["scenario_group"] == s) & (data["prior_group_fixed"] == p)]
+        for i, mode in enumerate(MODE_ORDER):
+            dm = ds[ds["experiment_mode"] == mode].sort_values("round_t")
+            if dm.empty:
+                continue
+            x = pd.to_numeric(dm["round_t"], errors="coerce").to_numpy(dtype=float)
+            y = pd.to_numeric(dm["mean"], errors="coerce").to_numpy(dtype=float)
+            low = pd.to_numeric(dm["ci_low"], errors="coerce").to_numpy(dtype=float)
+            high = pd.to_numeric(dm["ci_high"], errors="coerce").to_numpy(dtype=float)
+            color = _alt_color(mode, "mode")
+            is_key = mode in {"evaluation_only", "full_ai"}
+            ax.plot(x, y, color=color, linewidth=2.2 if is_key else 1.1, alpha=0.98 if is_key else 0.36, label=_short_label(mode, "mode"), zorder=3 if is_key else 2)
+            band_scale = 0.42
+            low_vis = y - (y - low) * band_scale
+            high_vis = y + (high - y) * band_scale
+            ax.fill_between(x, low_vis, high_vis, color=color, alpha=0.10 if is_key else 0.035, linewidth=0, zorder=1)
+        ax.axhline(float(threshold), color="#6A655D", linestyle="--", linewidth=0.9, alpha=0.65)
+        ax.set_xlim(0, x_cap)
+        ax.set_xticks(np.arange(0, x_cap + 1, 40))
+        ax.set_ylim(0, 1.0)
+        ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
+        _label_metric_axis(ax, "round_t", "max_preference_current")
+        ax.set_ylabel("Max_Preference_Current")
+        _style_alt_ax(ax, grid_axis="y")
+    axes[0, 0].legend(title="Mode", fontsize=8, frameon=False)
+    png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6D_alt_threshold_gap_heatmap")
+    _register_fig(fig_idx, "Figure6D_alt_heatmap", "Threshold Trajectory With CI", "trajectories", "Mean maximum-preference trajectory with threshold line and uncertainty bands", png, pdf, csv_path)
+
+
 def _figure4(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
     panels = []
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
@@ -1290,6 +2049,7 @@ def _figure4(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             "status": "generated",
         }
     )
+    _figure4_alt_matrix(subject_df, dirs, fig_idx)
 
 
 def _figure5(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
@@ -1346,8 +2106,8 @@ def _figure5(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
                 ax.scatter(np.full(len(vals), i + 1) + jitter, vals, s=10, alpha=0.25, color=_get_color(m, "mode"))
             ax.set_xticks(np.arange(1, len(labels) + 1))
             ax.set_xticklabels([_short_label(m, "mode") for m in labels], rotation=0, ha="center")
-        ax.set_title(title)
-        ax.set_ylabel(metric)
+        ax.set_title(_pretty_panel_title(title))
+        ax.set_ylabel(_pretty_label(metric))
         ax.grid(axis="y", linestyle="--", alpha=0.2)
     apng, apdf = _save_fig(fig2, dirs["fig_appendix"] / "fig5_judgment_outcomes_distribution")
 
@@ -1376,6 +2136,7 @@ def _figure5(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             "status": "generated",
         }
     )
+    _figure5_alt_dumbbell(subject_df, dirs, fig_idx)
 
 
 def _prepare_traj_all(runs: list[RunData]) -> pd.DataFrame:
@@ -1676,8 +2437,7 @@ def _figure6(
                     alpha=1.0,
                 )
             ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')} | {_short_label(m, 'mode')}", fontsize=9)
-            ax.set_xlabel("round_t")
-            ax.set_ylabel("mean preference by option")
+            _label_metric_axis(ax, "round_t", "mean preference by option")
             ax.grid(alpha=0.2, linestyle="--")
     handles, labels = axes[0, 0].get_legend_handles_labels()
     if handles:
@@ -1722,8 +2482,7 @@ def _figure6(
                 continue
             ax.plot(dm["round_t"], dm["mean"], color=color, label=_short_label(m, "mode"), linewidth=1.6)
         ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
-        ax.set_xlabel("round_t")
-        ax.set_ylabel("margin_t")
+        _label_metric_axis(ax, "round_t", "margin_t")
         ax.grid(alpha=0.2, linestyle="--")
     axes[0, 0].legend(fontsize=8)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6C_margin_over_time")
@@ -1739,6 +2498,7 @@ def _figure6(
             "status": "generated",
         }
     )
+    _figure6c_alt_heatmap(g2, dirs, fig_idx)
 
     # 6D threshold crossing
     threshold = float(decision_threshold)
@@ -1763,8 +2523,7 @@ def _figure6(
             ax.plot(dm["round_t"], dm["max_pref_mean"], color=color, label=_short_label(m, "mode"), linewidth=1.6)
         ax.axhline(threshold, color="black", linestyle="--", linewidth=1.0, alpha=0.8, label="threshold")
         ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
-        ax.set_xlabel("round_t")
-        ax.set_ylabel("max_preference_t")
+        _label_metric_axis(ax, "round_t", "max_preference_t")
         ax.grid(alpha=0.2, linestyle="--")
     axes[0, 0].legend(fontsize=8)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6D_threshold_crossing")
@@ -1780,6 +2539,7 @@ def _figure6(
             "status": "generated",
         }
     )
+    _figure6d_alt_threshold_heatmap(tt, threshold, dirs, fig_idx)
 
     # Multi-subject spaghetti (appendix robustness)
     sub_sample_rows = []
@@ -1872,6 +2632,7 @@ def _figure7(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             "status": "generated",
         }
     )
+    _figure7_alt_slope(subject_df, dirs, fig_idx)
 
 
 def _figure8(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]], missing_notes: list[str]) -> None:
@@ -1928,6 +2689,7 @@ def _figure8(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             "status": "generated",
         }
     )
+    _figure8_alt_radar(out, dirs, fig_idx)
 
 
 def _figure9(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]], missing_notes: list[str]) -> None:
@@ -2018,6 +2780,7 @@ def _figure9(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             "status": "generated",
         }
     )
+    _figure9_alt_bubble(subject_df, dirs, fig_idx)
 
 
 def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict[str, Any]]) -> None:
@@ -2109,11 +2872,11 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
                 axes[2].scatter(np.full(len(vals), i + 1) + jitter, vals, s=9, alpha=0.3, color=_get_color(m, "mode"))
             axes[2].set_xticks(np.arange(1, len(labels) + 1))
             axes[2].set_xticklabels([_short_label(m, "mode") for m in labels], rotation=0, ha="center")
-        axes[0].set_title("box")
-        axes[1].set_title("violin")
-        axes[2].set_title("jitter")
+        axes[0].set_title("Box")
+        axes[1].set_title("Violin")
+        axes[2].set_title("Jitter")
         for ax in axes:
-            ax.set_ylabel(metric)
+            ax.set_ylabel(_pretty_label(metric))
             ax.grid(axis="y", linestyle="--", alpha=0.2)
         png, pdf = _save_fig(fig, dirs["fig_dist"] / f"figA3_distribution_{metric}")
         _save_csv(d, dirs["csv"] / f"figA3_distribution_{metric}_data.csv")
@@ -2149,7 +2912,7 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
         ax.set_xticklabels([_short_label(c, "scenario") for c in p1.columns], rotation=0, ha="center")
         ax.set_yticks(range(len(p1.index)))
         ax.set_yticklabels([_short_label(i, "mode") for i in p1.index])
-        ax.set_title(f"{metric}: mode x scenario")
+        ax.set_title(f"{_pretty_label(metric)}: Mode X Scenario")
         fig.colorbar(im, ax=ax)
         png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_mode_scenario_heatmap_{metric}")
         _save_csv(p1.reset_index().rename(columns={"experiment_mode": "row"}), dirs["csv"] / f"figA4_mode_scenario_heatmap_{metric}_data.csv")
@@ -2176,7 +2939,7 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
             ax.set_xticklabels([_short_label(c, "prior") for c in p2.columns], rotation=0, ha="center")
             ax.set_yticks(range(len(p2.index)))
             ax.set_yticklabels([_short_label(i, "mode") for i in p2.index])
-            ax.set_title(f"{metric}: mode x prior")
+            ax.set_title(f"{_pretty_label(metric)}: Mode X Prior")
             fig.colorbar(im, ax=ax)
             png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_mode_prior_heatmap_{metric}")
             _save_csv(p2.reset_index().rename(columns={"experiment_mode": "row"}), dirs["csv"] / f"figA4_mode_prior_heatmap_{metric}_data.csv")
@@ -2209,7 +2972,7 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
             ax.set_xticklabels([_short_label(c, "prior") for c in p3.columns], rotation=0, ha="center")
             ax.set_yticks(range(len(p3.index)))
             ax.set_yticklabels([_short_label(i, "scenario") for i in p3.index])
-            ax.set_title(f"{metric}: scenario x prior | {_short_label(mode, 'mode')}")
+            ax.set_title(f"{_pretty_label(metric)}: Scenario X Prior | {_short_label(mode, 'mode')}")
             fig.colorbar(im, ax=ax)
             png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_scenario_prior_within_mode_{mode}_{metric}")
             tmp = p3.reset_index().rename(columns={"scenario_group": "row"})
@@ -2337,9 +3100,8 @@ def _diagnostics(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[
             r = float(np.corrcoef(xs, ys)[0, 1])
         else:
             r = np.nan
-        ax.set_title(f"{title} (r={r:.3f})")
-        ax.set_xlabel(x)
-        ax.set_ylabel(y)
+        ax.set_title(f"{_pretty_label(title)} (r={r:.3f})")
+        _label_metric_axis(ax, x, y)
         ax.legend(fontsize=8)
         ax.grid(alpha=0.2, linestyle="--")
         png, pdf = _save_fig(fig, dirs["fig_diag_scatter"] / stem_name)
@@ -2465,7 +3227,7 @@ def _effect_size_forest(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
     labels = [f"{r.metric}: {r.comparison}" for r in plot.itertuples()]
     ax.set_yticks(y)
     ax.set_yticklabels(labels, fontsize=8)
-    ax.set_xlabel("Cohen's d (95% CI)")
+    ax.set_xlabel("Cohen's D (95% CI)")
     ax.set_title("Effect Size Forest Plot")
     ax.grid(axis="x", linestyle="--", alpha=0.25)
     png, pdf = _save_fig(fig, dirs["fig_eff"] / "figA6_effect_size_forest")
@@ -2532,8 +3294,7 @@ def _attribute_option_figures(
                     continue
                 ax.plot(dd["round_t"], dd["mean_weight"], label=_short_label(attr, "attribute"), color=_get_color(attr, "attribute"))
             ax.set_title(f"{_short_label(scenario, 'scenario')} | {_short_label('full_ai', 'mode')}")
-            ax.set_xlabel("round_t")
-            ax.set_ylabel("mean W_t_h")
+            _label_metric_axis(ax, "round_t", "mean W_t_h")
             ax.grid(alpha=0.2, linestyle="--")
         axes[1].legend(fontsize=8)
         png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_attention_weight_trajectory")
@@ -2724,8 +3485,7 @@ def _attribute_option_figures(
                     continue
                 ax.plot(dm["round_t"], dm["mean_preference"], color=color, label=_short_label(mode, "mode"))
             ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label('Option_A', 'option')}")
-            ax.set_xlabel("round_t")
-            ax.set_ylabel("mean preference")
+            _label_metric_axis(ax, "round_t", "mean preference")
             ax.grid(alpha=0.2, linestyle="--")
         axes[1].legend(fontsize=8)
         png, pdf = _save_fig(fig, dirs["fig_appendix_opt"] / "option_preference_trajectory")
@@ -2786,7 +3546,7 @@ def _attribute_option_figures(
             ax.set_xticks(x)
             ax.set_xticklabels([_short_label(m, "mode") for m in MODE_ORDER], rotation=0, ha="center")
             ax.set_title(_short_label(s, "scenario"))
-            ax.set_ylabel("Top1 share")
+            ax.set_ylabel("Top1 Share")
         axes[1].legend()
         png, pdf = _save_fig(fig, dirs["fig_appendix_opt"] / "option_rank_shift_plot")
         fig_idx.append(
@@ -2817,6 +3577,7 @@ def _write_figure_plan(path: Path) -> None:
         "| Figure7 | Conflict Moderation | interaction point plots | scenario_group, experiment_mode, core metrics | moderation | Test conflict amplification of reshaping |",
         "| Figure8 | Prior Moderation | interaction point plots | prior_group_fixed, scenario_group, experiment_mode, outcomes | moderation | Test fixed-prior boundary effects |",
         "| Figure9 | Confidence Gate | point plots | Q_t_ai-derived metrics | confidence | Test confidence-gated mechanism |",
+        "| Figure4/5/6C/6D/7/8/9 alt | Upgraded Alternatives | matrix / dumbbell / heatmap / slope / radar / bubble | same fields as paired original figures | main_text/moderation/trajectories/confidence | Provide higher-impact visual alternatives while preserving original figures |",
         "| FigureA1-A6 | Appendix Diagnostics | dashboard/distribution/heatmap/scatter(pooled + mechanism-valid)/forest | core + confidence + trajectory derived | appendix/diagnostics | Robustness and diagnostics |",
         "",
         "Notes:",
