@@ -14,3 +14,6 @@ outputs_test/
 outputs_test2/
 outputs_refactor_test/
 .uv_cache/
+
+# Local project notes
+project_framework.md
