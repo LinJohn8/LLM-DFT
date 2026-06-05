@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import ast
@@ -18,6 +18,13 @@ plt.rcParams.update(
     {
         "font.family": "Times New Roman",
         "font.serif": ["Times New Roman"],
+        "font.size": 12,
+        "axes.titlesize": 13,
+        "axes.labelsize": 12,
+        "xtick.labelsize": 10,
+        "ytick.labelsize": 10,
+        "legend.fontsize": 10,
+        "legend.title_fontsize": 11,
         "pdf.fonttype": 42,
         "ps.fonttype": 42,
     }
@@ -534,7 +541,7 @@ def _draw_annotated_matrix(ax: Any, matrix: pd.DataFrame, cmap: str = "viridis")
     for y in range(arr.shape[0]):
         for x in range(arr.shape[1]):
             if np.isfinite(arr[y, x]):
-                ax.text(x, y, f"{arr[y, x]:.2f}", ha="center", va="center", fontsize=7, color="white")
+                ax.text(x, y, f"{arr[y, x]:.2f}", ha="center", va="center", fontsize=9, color="white")
     return im
 
 
@@ -601,7 +608,7 @@ def _style_alt_ax(ax: Any, grid_axis: str = "x") -> None:
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_color("#C8C3B8")
     ax.spines["bottom"].set_color("#C8C3B8")
-    ax.tick_params(colors="#333333", labelsize=8)
+    ax.tick_params(colors="#333333", labelsize=10)
 
 
 def _alt_panel_label(
@@ -619,7 +626,7 @@ def _alt_panel_label(
         transform=ax.transAxes,
         ha="left",
         va="bottom",
-        fontsize=10,
+        fontsize=12,
         fontweight="bold",
         color="#222222",
     )
@@ -753,7 +760,7 @@ def _alt_condition_matrix_panel(
         for j, col_key in enumerate(col_order):
             rr = lookup.get((row_key, col_key))
             if rr is None:
-                ax.text(j, i, "NA", ha="center", va="center", fontsize=7, color="#777777")
+                ax.text(j, i, "NA", ha="center", va="center", fontsize=9, color="#777777")
                 continue
             mean = float(rr["mean"])
             ci_low = float(rr["ci_low"])
@@ -764,13 +771,13 @@ def _alt_condition_matrix_panel(
             ax.plot([x0, x1], [i + 0.27, i + 0.27], color="#222222", linewidth=1.15, solid_capstyle="round")
             ax.scatter(xm, i + 0.27, s=15, color="#222222", edgecolor="white", linewidth=0.35, zorder=4)
             text_color = "white" if float(norm(mean)) < 0.45 else "#1F1F1F"
-            ax.text(j, i - 0.10, f"{mean:.2f}", ha="center", va="center", fontsize=8, color=text_color)
+            ax.text(j, i - 0.10, f"{mean:.2f}", ha="center", va="center", fontsize=10, color=text_color)
 
     ax.set_xticks(np.arange(-0.5, len(col_order), 1), minor=True)
     ax.set_yticks(np.arange(-0.5, len(row_order), 1), minor=True)
     ax.grid(which="minor", color="white", linewidth=1.2)
     ax.tick_params(which="minor", bottom=False, left=False)
-    ax.tick_params(axis="both", length=0, labelsize=8)
+    ax.tick_params(axis="both", length=0, labelsize=10)
     _alt_panel_label(ax, panel_label, panel_title)
     ax.set_facecolor("#FBFBF8")
     for spine in ax.spines.values():
@@ -1603,12 +1610,12 @@ def _figure4_alt_matrix(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
                 ring = size + 220 * min(ci_width / max(vmax, 1e-12), 1.0)
                 ax.scatter(j, i, s=ring, facecolors="none", edgecolors="#2D2D2D", linewidths=0.8, alpha=0.45, zorder=2)
                 ax.scatter(j, i, s=size, color=cmap(norm(mean)), edgecolor="white", linewidth=0.75, zorder=3)
-                ax.text(j, i, f"{mean:.2f}", ha="center", va="center", fontsize=8, color="#202020", zorder=4)
+                ax.text(j + 0.18, i, f"{mean:.2f}", ha="left", va="center", fontsize=10, color="#202020", zorder=4)
         ax.set_xticks(range(len(metrics)))
         ax.set_xticklabels([_pretty_label(m) for m in metrics])
         ax.set_yticks(range(len(MODE_ORDER)))
         ax.set_yticklabels([_short_label(m, "mode") for m in MODE_ORDER])
-        ax.set_xlim(-0.55, len(metrics) - 0.45)
+        ax.set_xlim(-0.55, len(metrics) - 0.20)
         ax.set_ylim(len(MODE_ORDER) - 0.5, -0.5)
         _alt_panel_label(ax, panel, f"{_short_label(scenario, 'scenario')} Path Activation")
         _style_alt_ax(ax, grid_axis="none")
@@ -1725,7 +1732,7 @@ def _figure7_alt_slope(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx:
                 ax.scatter(j, i, s=ring, facecolors="none", edgecolors="#4A4640", linewidths=0.7, alpha=0.42, zorder=2)
                 ax.scatter(j, i, s=size, color=cmap(norm(mean)), edgecolor="white", linewidth=0.75, zorder=3)
                 text_color = "#1F1F1F"
-                ax.text(j, i, f"{mean:.2f}", ha="center", va="center", fontsize=8, color=text_color, zorder=4)
+                ax.text(j, i, f"{mean:.2f}", ha="center", va="center", fontsize=10, color=text_color, zorder=4)
         ax.set_yticks(range(len(SCENARIO_ORDER)))
         ax.set_yticklabels([_short_label(s, "scenario") for s in SCENARIO_ORDER])
         ax.set_xticks(range(len(MODE_ORDER)))
@@ -1809,7 +1816,7 @@ def _figure8_alt_radar(out: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[d
                     label="SP" if (r == 0 and c == 0 and i == 0) else "",
                 )
                 delta = wmean - smean
-                ax.text(xmax, yy, f"Δ {delta:.2f}", ha="right", va="center", fontsize=7, color="#5E5A52")
+                ax.text(xmax, yy, f"螖 {delta:.2f}", ha="right", va="center", fontsize=9, color="#5E5A52")
             ax.set_yticks(np.arange(len(paths)))
             ax.set_yticklabels([_short_label(p, "mode") for p in paths])
             ax.invert_yaxis()
@@ -1817,9 +1824,9 @@ def _figure8_alt_radar(out: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[d
             ax.set_xlabel(_pretty_label(metric))
             _alt_panel_label(ax, f"Panel {chr(65 + r * len(metrics) + c)}", f"{_short_label(scenario, 'scenario')} | {_pretty_label(metric)}")
             _style_alt_ax(ax, grid_axis="x")
-            ax.text(0.98, -0.25, "Δ = weak - strong", transform=ax.transAxes, ha="right", va="top", fontsize=7, color="#6A655D")
+            ax.text(0.98, -0.25, "螖 = weak - strong", transform=ax.transAxes, ha="right", va="top", fontsize=9, color="#6A655D")
     fig.subplots_adjust(hspace=0.42, wspace=0.25)
-    axes[0, 0].legend(title="Prior", fontsize=8, frameon=False, loc="lower right")
+    axes[0, 0].legend(title="Prior", fontsize=10, frameon=False, loc="lower right")
     png, pdf = _save_fig(fig, dirs["fig_mod"] / "fig8_alt_prior_radar")
     _register_fig(fig_idx, "Figure8_alt_radar", "Prior Paired Dumbbell Matrix", "moderation", "Weak-strong paired prior comparison by AI path, outcome, and scenario", png, pdf, csv_path)
 
@@ -1867,7 +1874,7 @@ def _figure9_alt_bubble(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
                 ax.plot([cell_left, end_x], [yy, yy], color=color, linewidth=5.8, solid_capstyle="round", alpha=0.74, zorder=2)
                 ax.plot([low_x, high_x], [yy, yy], color="#2D2D2D", linewidth=0.8, alpha=0.55, zorder=3)
                 ax.scatter(end_x, yy, s=24, color=color, edgecolor="white", linewidth=0.6, zorder=4)
-                ax.text(j + 0.42, yy, f"{mean:.2f}", ha="right", va="center", fontsize=7, color="#2A2A2A")
+                ax.text(j + 0.42, yy, f"{mean:.2f}", ha="right", va="center", fontsize=9, color="#2A2A2A")
             ax.vlines([j - 0.42, j + 0.42], i - 0.42, i + 0.42, color="#E1DCD0", linewidth=0.6, zorder=1)
     ax.set_xticks(range(len(plot_modes)))
     ax.set_xticklabels([_short_label(m, "mode") for m in plot_modes])
@@ -1875,7 +1882,7 @@ def _figure9_alt_bubble(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
     ax.set_yticklabels([_pretty_label(m) for m in y_order])
     ax.set_xlim(-0.55, len(plot_modes) - 0.45)
     ax.set_ylim(len(y_order) - 0.5, -0.5)
-    _alt_panel_label(ax, "Panel A", "Confidence Gate Diagnostic Matrix", text_fontsize=10, text_fontweight="bold")
+    _alt_panel_label(ax, "Panel A", "Confidence Gate Diagnostic Matrix", text_fontsize=12, text_fontweight="bold")
     _style_alt_ax(ax, grid_axis="none")
     for spine in ax.spines.values():
         spine.set_visible(False)
@@ -1886,7 +1893,7 @@ def _figure9_alt_bubble(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
     ax.legend(
         handles=handles,
         title="Scenario",
-        fontsize=8,
+        fontsize=10,
         frameon=False,
         loc="upper left",
         bbox_to_anchor=(1.02, 1.0),
@@ -1925,7 +1932,7 @@ def _figure6c_alt_heatmap(g2: pd.DataFrame, dirs: dict[str, Path], fig_idx: list
         ax.set_xlim(0, x_cap)
         ax.set_ylim(0, 1.0)
         _style_alt_ax(ax, grid_axis="y")
-    axes[0, 0].legend(title="Mode", fontsize=8, frameon=False)
+    axes[0, 0].legend(title="Mode", fontsize=10, frameon=False)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6C_alt_margin_heatmap")
     _register_fig(fig_idx, "Figure6C_alt_heatmap", "Margin Trajectory With CI", "trajectories", "Mean preference margin trajectory with uncertainty bands", png, pdf, csv_path)
 
@@ -1974,7 +1981,7 @@ def _figure6d_alt_threshold_heatmap(tt: pd.DataFrame, threshold: float, dirs: di
         _label_metric_axis(ax, "round_t", "max_preference_current")
         ax.set_ylabel("Max_Preference_Current")
         _style_alt_ax(ax, grid_axis="y")
-    axes[0, 0].legend(title="Mode", fontsize=8, frameon=False)
+    axes[0, 0].legend(title="Mode", fontsize=10, frameon=False)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6D_alt_threshold_gap_heatmap")
     _register_fig(fig_idx, "Figure6D_alt_heatmap", "Threshold Trajectory With CI", "trajectories", "Mean maximum-preference trajectory with threshold line and uncertainty bands", png, pdf, csv_path)
 
@@ -2344,10 +2351,10 @@ def _figure6(
                     traj_out_rows.append(tmp)
                 ax.set_title(
                     f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')} | {_short_label(m, 'mode')} | sid={sid}",
-                    fontsize=8,
+                    fontsize=10,
                 )
                 ax.grid(alpha=0.2, linestyle="--")
-        axes[0, 0].legend(loc="upper left", fontsize=8)
+        axes[0, 0].legend(loc="upper left", fontsize=10)
         png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6A_representative_grid")
         traj_rep = pd.concat(traj_out_rows, ignore_index=True) if traj_out_rows else pd.DataFrame()
         _save_csv(traj_rep, dirs["csv"] / "fig6_preference_trajectory_data.csv")
@@ -2436,12 +2443,12 @@ def _figure6(
                     linewidth=1.3,
                     alpha=1.0,
                 )
-            ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')} | {_short_label(m, 'mode')}", fontsize=9)
+            ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')} | {_short_label(m, 'mode')}", fontsize=11)
             _label_metric_axis(ax, "round_t", "mean preference by option")
             ax.grid(alpha=0.2, linestyle="--")
     handles, labels = axes[0, 0].get_legend_handles_labels()
     if handles:
-        axes[0, 0].legend(handles[:3], labels[:3], fontsize=8, ncol=1)
+        axes[0, 0].legend(handles[:3], labels[:3], fontsize=10, ncol=1)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6B_average_preference_trajectory")
     fig_idx.append(
         {
@@ -2484,7 +2491,7 @@ def _figure6(
         ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
         _label_metric_axis(ax, "round_t", "margin_t")
         ax.grid(alpha=0.2, linestyle="--")
-    axes[0, 0].legend(fontsize=8)
+    axes[0, 0].legend(fontsize=10)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6C_margin_over_time")
     fig_idx.append(
         {
@@ -2525,7 +2532,7 @@ def _figure6(
         ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
         _label_metric_axis(ax, "round_t", "max_preference_t")
         ax.grid(alpha=0.2, linestyle="--")
-    axes[0, 0].legend(fontsize=8)
+    axes[0, 0].legend(fontsize=10)
     png, pdf = _save_fig(fig, dirs["fig_traj"] / "fig6D_threshold_crossing")
     fig_idx.append(
         {
@@ -2580,7 +2587,7 @@ def _figure6(
                 ax.plot(dmean["round_t"], dmean["margin_t"], color=color, linewidth=2.0, label=_short_label(m, "mode"))
             ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label(p, 'prior')}")
             ax.grid(alpha=0.2, linestyle="--")
-        axes[0, 0].legend(fontsize=8)
+        axes[0, 0].legend(fontsize=10)
         png, pdf = _save_fig(fig, dirs["fig_appendix"] / "fig6_multi_subject_spaghetti")
         fig_idx.append(
             {
@@ -2616,7 +2623,7 @@ def _figure7(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
             MODE_ORDER,
         )
         parts.append(s)
-    axes[0, 1].legend(title="Mode", fontsize=8)
+    axes[0, 1].legend(title="Mode", fontsize=10)
     png, pdf = _save_fig(fig, dirs["fig_mod"] / "fig7_conflict_moderation")
     out = pd.concat(parts, ignore_index=True)
     _save_csv(out, dirs["csv"] / "fig7_conflict_moderation_data.csv")
@@ -2673,7 +2680,7 @@ def _figure8(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
                 MODE_ORDER,
             )
             parts.append(s.assign(scenario_group=scenario))
-    axes[0, 2].legend(title="Mode", fontsize=8)
+    axes[0, 2].legend(title="Mode", fontsize=10)
     png, pdf = _save_fig(fig, dirs["fig_mod"] / "fig8_prior_moderation")
     out = pd.concat(parts, ignore_index=True)
     _save_csv(out, dirs["csv"] / "fig8_prior_moderation_data.csv")
@@ -2764,7 +2771,7 @@ def _figure9(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dict
     else:
         axes[1, 1].text(0.5, 0.5, "confidence_volatility not available", ha="center", va="center")
         axes[1, 1].axis("off")
-    axes[0, 1].legend(title="SC", fontsize=8)
+    axes[0, 1].legend(title="SC", fontsize=10)
     png, pdf = _save_fig(fig, dirs["fig_conf"] / "fig9_confidence_gate")
     out = pd.concat(parts, ignore_index=True)
     _save_csv(out, dirs["csv"] / "fig9_confidence_gate_data.csv")
@@ -3102,7 +3109,7 @@ def _diagnostics(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[
             r = np.nan
         ax.set_title(f"{_pretty_label(title)} (r={r:.3f})")
         _label_metric_axis(ax, x, y)
-        ax.legend(fontsize=8)
+        ax.legend(fontsize=10)
         ax.grid(alpha=0.2, linestyle="--")
         png, pdf = _save_fig(fig, dirs["fig_diag_scatter"] / stem_name)
         csv_path = dirs["csv"] / f"{stem_name}_data.csv"
@@ -3226,7 +3233,7 @@ def _effect_size_forest(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx
     ax.axvline(0.0, color="black", linestyle="--", linewidth=1.0)
     labels = [f"{r.metric}: {r.comparison}" for r in plot.itertuples()]
     ax.set_yticks(y)
-    ax.set_yticklabels(labels, fontsize=8)
+    ax.set_yticklabels(labels, fontsize=10)
     ax.set_xlabel("Cohen's D (95% CI)")
     ax.set_title("Effect Size Forest Plot")
     ax.grid(axis="x", linestyle="--", alpha=0.25)
@@ -3296,7 +3303,7 @@ def _attribute_option_figures(
             ax.set_title(f"{_short_label(scenario, 'scenario')} | {_short_label('full_ai', 'mode')}")
             _label_metric_axis(ax, "round_t", "mean W_t_h")
             ax.grid(alpha=0.2, linestyle="--")
-        axes[1].legend(fontsize=8)
+        axes[1].legend(fontsize=10)
         png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_attention_weight_trajectory")
         fig_idx.append(
             {
@@ -3487,7 +3494,7 @@ def _attribute_option_figures(
             ax.set_title(f"{_short_label(s, 'scenario')} | {_short_label('Option_A', 'option')}")
             _label_metric_axis(ax, "round_t", "mean preference")
             ax.grid(alpha=0.2, linestyle="--")
-        axes[1].legend(fontsize=8)
+        axes[1].legend(fontsize=10)
         png, pdf = _save_fig(fig, dirs["fig_appendix_opt"] / "option_preference_trajectory")
         fig_idx.append(
             {
@@ -3971,3 +3978,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
