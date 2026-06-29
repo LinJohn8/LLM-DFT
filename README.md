@@ -1,122 +1,125 @@
-﻿# LLM_DFT: 人-AI 协同决策仿真项目
+# LLM_DFT: Human-AI Collaborative Decision Simulation
 
-本项目实现完整可运行流程：
-- 幸福度 CSV 读取与预处理
-- 5维属性映射（health/social/achievement/emotion/resource）
-- DFT + AI 扩展动态迭代
-- 全量日志记录（宽表 + 长表 + LLM审计）
-- 结果保存、约束校验、可视化查看
+[Chinese README](readme-zh.md)
+
+This project provides a complete runnable workflow for:
+- Reading and preprocessing wellbeing CSV data
+- Mapping records to five attributes: `health`, `social`, `achievement`, `emotion`, and `resource`
+- Running DFT dynamics with an AI extension
+- Recording full logs, including wide tables, long tables, and LLM audit logs
+- Saving results, validating constraints, and viewing visualizations
 
 ---
 
-## 1. 项目结构
+## 1. Project Structure
 
 ```text
 F:\AIWork\LLM_DFT
-├─ main.py                      # 只负责跑仿真并产出结果
-├─ vis_main.py                  # 只负责可视化查看
-├─ README.md
-├─ requirements.txt
-├─ .env.sample
-├─ data_source/
-│  └─ Wellbeing_and_lifestyle_data_Kaggle_sorted.csv
-├─ dft_ai_sim/
-│  ├─ __init__.py
-│  ├─ config.py
-│  ├─ data_processing.py
-│  ├─ mapping.py
-│  ├─ ai_module.py
-│  ├─ dynamics.py
-│  ├─ simulation.py
-│  ├─ io_utils.py
-│  ├─ visualization_viewer.py
-│  └─ prompts/
-│     ├─ attribute_salience_prompt.md
-│     ├─ option_scores_prompt.md
-│     └─ confidence_prompt.md
-└─ outputs/                     # 自动生成
+|- main.py                      # Runs simulations and produces results
+|- vis_main.py                  # Opens the visualization viewer
+|- README.md
+|- readme-zh.md
+|- requirements.txt
+|- .env.sample
+|- data_source/
+|  `- Wellbeing_and_lifestyle_data_Kaggle_sorted.csv
+|- dft_ai_sim/
+|  |- __init__.py
+|  |- config.py
+|  |- data_processing.py
+|  |- mapping.py
+|  |- ai_module.py
+|  |- dynamics.py
+|  |- simulation.py
+|  |- io_utils.py
+|  |- visualization_viewer.py
+|  `- prompts/
+|     |- attribute_salience_prompt.md
+|     |- option_scores_prompt.md
+|     `- confidence_prompt.md
+`- outputs/                     # Generated automatically
 ```
 
 ---
 
-## 2. 输出目录规则
+## 2. Output Directory Rules
 
-运行 `main.py` 时：
-- 输出根目录固定为 `outputs/`
-- 每次运行自动创建新子目录：`outputN_模型标签`
-  - 例如：`output1_rule`、`output2_llm-deepseek`、`output3_llm-minimax_openai`
+When `main.py` runs:
+- The output root directory is fixed as `outputs/`
+- Each run automatically creates a new subdirectory: `outputN_model-label`
+  - Examples: `output1_rule`, `output2_llm-deepseek`, `output3_llm-minimax_openai`
 
-每个 `outputN` 内关键文件：
+Key files in each `outputN` directory:
 
 ```text
 outputN/
-├─ config_used.json
-├─ run_profile.txt
-├─ final_results/final_results.csv
-├─ trajectory_logs/trajectory_logs.csv
-├─ trajectory_logs/trajectory_logs_long.csv
-├─ ai_logs/ai_logs.csv
-├─ ai_logs/llm_audit_logs.csv
-├─ validation/step_validation.csv
-├─ validation/validation_summary.csv
-├─ analysis/ablation_summary.csv
-└─ visualization_data/*.csv
+|- config_used.json
+|- run_profile.txt
+|- final_results/final_results.csv
+|- trajectory_logs/trajectory_logs.csv
+|- trajectory_logs/trajectory_logs_long.csv
+|- ai_logs/ai_logs.csv
+|- ai_logs/llm_audit_logs.csv
+|- validation/step_validation.csv
+|- validation/validation_summary.csv
+|- analysis/ablation_summary.csv
+`- visualization_data/*.csv
 ```
 
 ---
 
-## 3. 依赖环境（uv）
+## 3. Environment Setup with uv
 
-建议 Python 3.10+。
+Python 3.10+ is recommended.
 
 ```bash
 uv venv .venv
 ```
 
-Windows 下若遇到 uv 默认缓存目录权限问题：
+If uv has permission issues with its default cache directory on Windows:
 
 ```bash
 $env:UV_CACHE_DIR="$PWD\.uv_cache"
 ```
 
-安装依赖：
+Install dependencies:
 
 ```bash
 uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 ```
 
-说明：
-- 文件夹选择器使用 `tkinter`（Python 标准库）
-- `.env.sample` 复制为 `.env` 后填写真实密钥
+Notes:
+- The folder picker uses `tkinter`, which is part of the Python standard library.
+- Copy `.env.sample` to `.env` and fill in real API keys when needed.
 
 ---
 
-## 4. 启动方式（可直接复制命令）
+## 4. How to Run
 
-### 4.1 先说结论
+### 4.1 Quick Summary
 
-- 不填任何 `.env` key：可以跑（默认 `rule` 模式）。
-- 只有在 `--ai-mode llm` 时才需要 AI key。
-- `llm` 模式下 key 选择策略：
-  - 有 `DEEPSEEK_API_KEY`：用 DeepSeek（即使同时有 MiniMax）。
-  - 无 DeepSeek 且有 MiniMax key：用 MiniMax。
-  - 两者都没有：终端提示需要 AI key，并停止 llm 运行。
+- With no `.env` keys, the project can still run in the default `rule` mode.
+- AI keys are required only when using `--ai-mode llm`.
+- In `llm` mode, the key selection strategy is:
+  - If `DEEPSEEK_API_KEY` exists, use DeepSeek, even if MiniMax is also configured.
+  - If DeepSeek is missing and a MiniMax key exists, use MiniMax.
+  - If neither exists, the terminal prompts that an AI key is required and stops the LLM run.
 
-### 4.2 仿真运行入口（main.py）
+### 4.2 Simulation Entry Point: main.py
 
-规则模式（默认，不需要任何 key）：
+Rule mode, the default and no key required:
 
 ```bash
 .\.venv\Scripts\python main.py
 ```
 
-显式规则模式（不需要 key）：
+Explicit rule mode, no key required:
 
 ```bash
 .\.venv\Scripts\python main.py --ai-mode rule
 ```
 
-机制拆分实验（不改 DFT 主方程）：
+Mechanism decomposition experiments without changing the main DFT equation:
 
 ```bash
 .\.venv\Scripts\python main.py --ai-mode rule --experiment-mode human_only --max-subjects 10
@@ -125,36 +128,37 @@ uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 .\.venv\Scripts\python main.py --ai-mode rule --experiment-mode full_ai --max-subjects 10
 ```
 
-LLM 模式（自动按 `.env` key 选择 provider）：
+LLM mode, with provider selected automatically from `.env` keys:
 
 ```bash
 .\.venv\Scripts\python main.py --ai-mode llm
 ```
 
-LLM 模式（希望走 DeepSeek）：
+LLM mode, requesting DeepSeek:
 
 ```bash
 .\.venv\Scripts\python main.py --ai-mode llm --llm-provider deepseek
 ```
 
-DeepSeek 默认配置已改为：
+Default DeepSeek configuration:
 - `DEEPSEEK_MODEL=deepseek-v4-flash`
-- `DEEPSEEK_THINKING_TYPE=disabled`（非思考模式）
+- `DEEPSEEK_THINKING_TYPE=disabled`, non-thinking mode
 
-LLM 模式（希望走 MiniMax OpenAI 兼容）：
+LLM mode, requesting MiniMax OpenAI-compatible mode:
 
 ```bash
 .\.venv\Scripts\python main.py --ai-mode llm --llm-provider minimax_openai
 ```
 
-说明：当 `--llm-provider` 与 key 优先策略冲突时，代码会按 key 策略重选并在终端提示。
-运行时终端会显示按样本数统计的进度条（done/total、速度、ETA）。
-`llm` 模式会显示心跳状态（`running/queued/active_ids`），即使某些样本长时间未完成，也能看到当前正在执行哪些样本。
-`llm` 模式下进度条下方还会输出每次 LLM 调用状态行（`success/retry_wait/failed/parse_error`），并附带该次返回文本或错误摘要（截断展示）。
-样本级并行线程 `NUM_WORKERS` 默认是 `2`，可在 `.env` 中修改，或用 `--num-workers` 临时覆盖。
-运行中支持“优雅中断并保存已完成数据”：`Ctrl+C` 或 Stop File（见下文）。
+Notes:
+- If `--llm-provider` conflicts with the key priority strategy, the code reselects the provider according to the key strategy and prints a terminal message.
+- During execution, the terminal displays a progress bar with completed/total count, speed, and ETA.
+- `llm` mode displays heartbeat status, including `running/queued/active_ids`, so you can see which samples are active even if some samples take a long time.
+- In `llm` mode, each LLM call prints a status line below the progress bar, such as `success/retry_wait/failed/parse_error`, with a truncated response or error summary.
+- Sample-level parallelism is controlled by `NUM_WORKERS`, defaulting to `2`. It can be changed in `.env` or temporarily overridden with `--num-workers`.
+- The run supports graceful interruption and saving completed data with `Ctrl+C` or a stop file.
 
-常用完整参数示例：
+Common full-parameter example:
 
 ```bash
 .\.venv\Scripts\python main.py \
@@ -168,124 +172,131 @@ LLM 模式（希望走 MiniMax OpenAI 兼容）：
   --prompt-version v1
 ```
 
-### 4.2.1 中途停止并保存（Graceful Stop）
+### 4.2.1 Stop Mid-Run and Save: Graceful Stop
 
-方式 A：`Ctrl + C`
-- 在主终端按 `Ctrl + C`，程序会停止继续提交新样本，并保存已完成样本的中间结果。
+Method A: `Ctrl + C`
+- Press `Ctrl + C` in the main terminal. The program stops submitting new samples and saves intermediate results for completed samples.
 
-方式 B：Stop File（推荐）
-- 在 `.env` 中设置（默认）：
+Method B: Stop file, recommended
+- Set the following in `.env`, enabled by default:
 
 ```text
 STOP_SIGNAL_FILE=.stop_run
 ```
 
-- 运行过程中，另开一个终端在项目目录创建该文件：
+- During execution, open another terminal in the project directory and create the file:
 
 ```powershell
 Set-Content -Path .stop_run -Value "stop"
 ```
 
-- 主程序检测到后会进入 graceful stop，并保存部分结果。
-- 下次运行前删除 stop 文件：
+- The main program detects the file, enters graceful stop, and saves partial results.
+- Delete the stop file before the next run:
 
 ```powershell
 Remove-Item -LiteralPath .stop_run
 ```
 
-### 4.2.2 LLM 并发等待机制（防止并发超限）
+### 4.2.2 LLM Concurrency Waiting
 
-当你样本线程较多（如 `NUM_WORKERS=8`），但 LLM 供应商允许并发较低（如 `5`）时，配置：
+When many sample threads are used, for example `NUM_WORKERS=8`, but the LLM provider allows lower concurrency, for example `5`, configure:
 
 ```text
 LLM_MAX_CONCURRENCY=5
 LLM_RATE_LIMIT_WAIT_SEC=8.0
 ```
 
-机制说明：
-- 同一 provider 的 LLM 请求共享并发令牌，超过上限会自动等待排队。
-- 对 `429` / `rate limit` / `concurrency` / `too many requests` 等错误，会自动等待后重试。
-- 对 JSON 解析/格式类错误，会给出明确报错（便于定位 prompt 或输出格式问题）。
+Mechanism:
+- LLM requests from the same provider share concurrency tokens and automatically wait in a queue when the limit is reached.
+- Errors such as `429`, `rate limit`, `concurrency`, and `too many requests` trigger automatic waiting and retry.
+- JSON parsing or format errors produce explicit errors for easier prompt/output debugging.
 
-### 4.3 可视化入口（vis_main.py）
+### 4.3 Visualization Entry Point: vis_main.py
 
-交互选择某次运行：
+Interactively select a run:
 
 ```bash
 .\.venv\Scripts\python vis_main.py
 ```
 
-直接指定：
+Specify a run directly:
 
 ```bash
 .\.venv\Scripts\python vis_main.py --run-folder output2_rule --subject-id 1
 ```
 
-图窗交互功能（新版）：
-- 启动后会显示总样本数与当前样本位置（例如 `Sample Index: 3 / 100`）。
-- 顶部提供模式按钮：
-  - `Subject View`：单样本核心机制图（5张）
-    - Preference Trajectory（含 threshold/decision round）
-    - Attention Shift（stacked area）
+Viewer interactions:
+- The viewer shows the total number of samples and current sample position, for example `Sample Index: 3 / 100`.
+- Top mode buttons:
+  - `Subject View`: core single-sample mechanism charts
+    - Preference Trajectory, with threshold and decision round
+    - Attention Shift, stacked area
     - AI Confidence Trace
     - Final Evaluation Heatmap
     - Narrative Decision Path
-  - `Global View`：总体分布图（3张）+ 对比预留接口
+  - `Global View`: global distribution charts and comparison placeholder
     - Final Choice Distribution
     - Decision Round Distribution
     - Average Attention Shift
-    - Rule vs LLM Comparison（预留，检测到成对实验后自动显示）
-- 底部提供按钮：`First / Prev / Next / Last / Random`。
-- 支持输入后跳转：
-  - `Sample #` + `Go#`：按第几个样本跳转（1..N）
-  - `subject_id` + `GoID`：按被试ID跳转
-- 在输入框按回车也可直接触发跳转。
-- 键盘快捷键：
-  - `Right / D / N`：下一样本
-  - `Left / A / P`：上一样本
-  - `Home / End`：首末样本
-  - `S`：切到 `Subject View`
-  - `G`：切到 `Global View`
+    - Rule vs LLM Comparison, shown automatically when paired experiments are detected
+- Bottom buttons: `First / Prev / Next / Last / Random`
+- Jump inputs:
+  - `Sample #` + `Go#`: jump by sample index, `1..N`
+  - `subject_id` + `GoID`: jump by subject ID
+- Pressing Enter in an input box also triggers the jump.
+- Keyboard shortcuts:
+  - `Right / D / N`: next sample
+  - `Left / A / P`: previous sample
+  - `Home / End`: first/last sample
+  - `S`: switch to `Subject View`
+  - `G`: switch to `Global View`
 
-### 4.4 .env 准备（仅 llm 需要）
+### 4.4 Preparing .env, Only Needed for llm
 
-复制模板：
+Copy the template:
 
 ```bash
 copy .env.sample .env
 ```
 
-只跑 `rule` 模式时，可以不创建 `.env`，或创建但不填 key。
+For `rule` mode only, `.env` is optional and keys are not required.
 
 ---
 
-## 5. LLM 与 DFT 的分工
+## 5. Division of Work Between LLM and DFT
 
-- LLM 只负责 AI 信号生成：
-  - 属性强调
-  - 方案评分参考
-  - 单一 AI 置信度 `Q_t_ai`（语义：模拟谨慎审核者对本轮 AI 输出的可采信程度）
-- DFT 负责动态更新系统：
-  - attention / evaluation / uncertainty / feedback / noise / valence / preference
+The LLM only generates AI signals:
+- Attribute salience
+- Option score references
+- A single AI confidence value `Q_t_ai`, meaning the simulated cautious auditor's trust in the current AI output
 
-即：
-- `LLM = AI信号生成器`
-- `DFT = 决策动态系统`
+DFT updates the dynamic system:
+- attention
+- evaluation
+- uncertainty
+- feedback
+- noise
+- valence
+- preference
 
-论文对齐的核心更新公式：
+In short:
+- `LLM = AI signal generator`
+- `DFT = decision dynamics system`
+
+Core paper-aligned update equations:
 
 - `P_{t+1} = S_t P_t + V_t`
 - `V_t = C @ (M_t @ W_t) + epsilon_t`
 
-说明：
-- 当前实现仅保留单一置信变量 `Q_t_ai`，不再使用 `Cred_t_ai` 与 `Q_eff_t`。
-- `resource` 属性仅由 `SUFFICIENT_INCOME + AGE_RESOURCE` 构成，`WORK_LIFE_BALANCE_SCORE` 保留为外部结果变量，不进入属性映射。
+Notes:
+- The current implementation keeps only the single confidence variable `Q_t_ai`; `Cred_t_ai` and `Q_eff_t` are no longer used.
+- The `resource` attribute is formed only from `SUFFICIENT_INCOME + AGE_RESOURCE`; `WORK_LIFE_BALANCE_SCORE` is retained as an external outcome variable and does not enter attribute mapping.
 
 ---
 
-## 5.1 Prompt 在哪里改（LLM 评估提示词）
+## 5.1 Where to Edit Prompts
 
-如果你要改“让 AI 怎么评估”的提示词，直接修改下面 3 个文件：
+To change how the AI evaluates, edit these three files:
 
 ```text
 dft_ai_sim/prompts/attribute_salience_prompt.md
@@ -293,108 +304,117 @@ dft_ai_sim/prompts/option_scores_prompt.md
 dft_ai_sim/prompts/confidence_prompt.md
 ```
 
-对应关系：
-- `attribute_salience_prompt.md`：生成 `A_t_ai`（属性强调）
-- `option_scores_prompt.md`：生成 `M_t_ai`（方案评分参考）
-- `confidence_prompt.md`：生成 `Q_t_ai`（单一可采信度置信分）
+Mapping:
+- `attribute_salience_prompt.md`: generates `A_t_ai`, attribute salience
+- `option_scores_prompt.md`: generates `M_t_ai`, option score reference
+- `confidence_prompt.md`: generates `Q_t_ai`, single trustworthiness confidence score
 
-加载逻辑位置：
-- `dft_ai_sim/ai_module.py` 中 `_load_prompt_template()` 会从 `dft_ai_sim/prompts/` 读取模板。
-- LLM 模式下每轮会自动填充占位符：
+Loading logic:
+- `_load_prompt_template()` in `dft_ai_sim/ai_module.py` reads templates from `dft_ai_sim/prompts/`.
+- In LLM mode, each round automatically fills these placeholders:
   - `{subject_profile}`
   - `{options_text}`
   - `{A_t_ai}`
   - `{M_t_ai}`
 
-注意：
-- 只要使用 `--ai-mode llm`，修改后的 prompt 会立即生效（无需改核心算法代码）。
-- `--prompt-version vX` 只是日志标记，方便你区分实验批次，不会自动切换到别的 prompt 文件。
+Notes:
+- As long as `--ai-mode llm` is used, edited prompts take effect immediately without changing the core algorithm code.
+- `--prompt-version vX` is only a log label for distinguishing experiment batches; it does not automatically switch to another prompt file.
 
-示例（修改 prompt 后直接运行）：
+Example after editing a prompt:
 
 ```bash
 .\.venv\Scripts\python main.py --ai-mode llm --prompt-version v2
 ```
 
-建议：
-- 保持“只输出 JSON”的约束不变，避免解析失败。
-- 如果改了 option 命名（例如不是 `Option_A/B/C`），`option_scores_prompt.md` 里建议也同步改成与当前场景一致的命名风格。
+Recommendations:
+- Keep the "JSON only" output constraint to avoid parsing failures.
+- If option names are changed, for example away from `Option_A/B/C`, update `option_scores_prompt.md` to match the current scenario's naming style.
 
 ---
 
-## 6. 常见流程（推荐）
+## 6. Recommended Workflow
 
-1. 仅跑规则模式（最快起步，不需要 key）
+1. Run rule mode first, which is the fastest way to start and requires no key:
 
 ```bash
 .\.venv\Scripts\python main.py --ai-mode rule
 ```
 
-2. 跑 LLM 模式（需要先准备 `.env` key）
+2. Run LLM mode after preparing `.env` keys:
 
 ```bash
 copy .env.sample .env
 ```
 
-填写 `.env` 后运行：
+Fill in `.env`, then run:
 
 ```bash
 .\.venv\Scripts\python main.py --ai-mode llm
 ```
 
-3. 查看可视化
+3. Open visualization:
 
 ```bash
 .\.venv\Scripts\python vis_main.py
 ```
 
-4. 查看指定一次运行（例如 `output2_rule`）
+4. View a specific run, for example `output2_rule`:
 
 ```bash
 .\.venv\Scripts\python vis_main.py --run-folder output1_rule
 ```
 
-5. 常见失败提示
+5. Common failure message:
 
 ```text
 AI mode is 'llm' but no AI key found...
 ```
 
-表示你启用了 `--ai-mode llm`，但 `.env` 中没有可用的 DeepSeek/MiniMax key。
+This means `--ai-mode llm` was enabled, but no usable DeepSeek or MiniMax key was found in `.env`.
 
+Useful option:
 
-一些方法：
 ```bash
-运行失败可能数值太大则启动：--max-subjects 样本量 --max-rounds 轮次
+If a run fails because values become too large, limit the sample count and rounds:
 .\.venv\Scripts\python main.py --ai-mode rule --max-subjects 100 --max-rounds 500
-
 ```
 
 ---
 
-## 7. 稳健性分析（Sensitivity Analysis）
+## 7. Sensitivity Analysis
 
-该入口执行“单参数逐一扫描（one-parameter-at-a-time）”，不是自动调参寻优。
+This entry point runs one-parameter-at-a-time scans. It is not automatic parameter optimization.
 
-扫描参数：
+Scanned parameters:
 - `gamma_h`
 - `lambda_h`
 - `beta_0`
 - `decision_threshold`
 
-运行示例：
+Run example:
 
 ```bash
 .\.venv\Scripts\python sensitivity_main.py --ai-mode rule --max-subjects 20
 ```
 
-可加机制模式：
+With a mechanism mode:
 
 ```bash
 .\.venv\Scripts\python sensitivity_main.py --ai-mode rule --experiment-mode full_ai --max-subjects 20
 ```
 
-输出：
+Outputs:
 - `outputs/outputN_.../analysis/sensitivity/sensitivity_summary.csv`
-- 每个参数值的子运行结果在：
+- Sub-run results for each parameter value:
   - `outputs/outputN_.../analysis/sensitivity/runs/<parameter>_<value>/`
+
+---
+
+## 8. License and Usage Permission
+
+This repository is part of an academic thesis/research project. It is not released as an open-source project.
+
+Unless the author provides written permission, all rights are reserved. You may view, run, and inspect the project for thesis evaluation, peer review, or non-commercial academic reproducibility, but you may not redistribute, sublicense, republish, commercially use, or publish derivative works based on this project.
+
+See [LICENSE](LICENSE) for the full usage notice.

@@ -1,0 +1,30 @@
+Academic Research Use Notice and Proprietary License
+
+Copyright (c) 2026 the project author(s). All rights reserved.
+
+This repository is part of an academic thesis/research project. The source
+code, prompts, documentation, experiment design, analysis workflow, and related
+materials are provided for academic review and reproducibility only.
+
+Permission is granted to view, run, and inspect the materials for thesis
+evaluation, peer review, or non-commercial academic reproducibility, provided
+that the original author(s) and project are properly credited.
+
+Unless prior written permission is obtained from the author(s), you may not:
+
+- Redistribute, sublicense, or republish this repository or substantial parts of it.
+- Use the materials for commercial purposes.
+- Incorporate the materials into commercial products or services.
+- Publish modified versions or derivative works as your own work.
+- Remove copyright, license, citation, or attribution notices.
+
+Third-party datasets, APIs, models, libraries, and other external resources are
+not covered by this license. Their own licenses, terms of use, and citation
+requirements still apply.
+
+If you cite, reuse, compare against, or build upon this project in academic
+work, please cite the corresponding thesis/paper or contact the author(s) for
+the preferred citation format.
+
+This notice is not an open-source license. No rights are granted except those
+explicitly stated above.
