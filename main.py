@@ -232,8 +232,40 @@ def main() -> None:
         action="store_true",
         help="Disable fallback to rule-based provider when LLM call fails",
     )
+    parser.add_argument(
+        "--front",
+        action="store_true",
+        help="Start the local web front console instead of running a simulation",
+    )
+    parser.add_argument(
+        "--front-host",
+        type=str,
+        default="127.0.0.1",
+        help="Host for --front mode",
+    )
+    parser.add_argument(
+        "--front-port",
+        type=int,
+        default=8765,
+        help="Port for --front mode",
+    )
+    parser.add_argument(
+        "--front-no-browser",
+        action="store_true",
+        help="Do not open the browser automatically in --front mode",
+    )
 
     args = parser.parse_args()
+
+    if args.front:
+        from front.app import run_server
+
+        run_server(
+            host=args.front_host,
+            port=args.front_port,
+            open_browser=not args.front_no_browser,
+        )
+        return
 
     config = SimulationConfig()
     config = load_config_from_env(config, env_file=args.env_file)

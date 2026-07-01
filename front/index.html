@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LLM-DFT 本地控制台</title>
+  <style>
+    :root {
+      --ink:#18212f; --muted:#667085; --line:#d9e0ea; --paper:rgba(255,255,255,.9);
+      --blue:#315f82; --teal:#2f7f73; --orange:#b9783a; --red:#a75d5d;
+      --bg1:#f4efe6; --bg2:#e7f0ef; --shadow:0 18px 55px rgba(25,37,52,.12);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin:0; color:var(--ink);
+      font-family:"Times New Roman","Microsoft YaHei",serif;
+      background:radial-gradient(circle at 8% 10%,rgba(185,120,58,.18),transparent 26rem),
+        radial-gradient(circle at 95% 0%,rgba(49,95,130,.16),transparent 25rem),
+        linear-gradient(135deg,var(--bg1),var(--bg2));
+      min-height:100vh;
+    }
+    header { padding:34px 42px 24px; display:flex; justify-content:space-between; gap:24px; align-items:flex-end; }
+    h1 { margin:0; font-size:38px; letter-spacing:-.03em; }
+    .subtitle { margin-top:8px; color:var(--muted); font-size:16px; max-width:880px; line-height:1.55; }
+    .pill { border:1px solid var(--line); padding:9px 13px; border-radius:999px; background:rgba(255,255,255,.65); color:var(--muted); white-space:nowrap; }
+    main { padding:0 42px 38px; display:grid; grid-template-columns:1.05fr .95fr; gap:22px; }
+    .card { background:var(--paper); border:1px solid rgba(255,255,255,.75); border-radius:24px; box-shadow:var(--shadow); overflow:hidden; backdrop-filter:blur(10px); }
+    .card h2 { margin:0; padding:20px 22px 12px; font-size:23px; }
+    .card .body { padding:0 22px 22px; }
+    .tabs { display:flex; gap:8px; padding:0 22px 16px; flex-wrap:wrap; }
+    .tab { border:1px solid var(--line); border-radius:999px; padding:9px 13px; background:#fff; cursor:pointer; color:var(--muted); }
+    .tab.active { background:var(--ink); color:white; border-color:var(--ink); }
+    .panel { display:none; } .panel.active { display:block; }
+    label { display:block; font-size:13px; color:#475467; margin:13px 0 6px; }
+    input, select, textarea {
+      width:100%; border:1px solid var(--line); border-radius:12px; padding:10px 12px;
+      background:rgba(255,255,255,.88); color:var(--ink); font-size:14px;
+      font-family:Consolas,"Microsoft YaHei",monospace;
+    }
+    textarea { min-height:440px; line-height:1.45; resize:vertical; }
+    code { font-family:Consolas,monospace; color:#244a64; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+    .input-with-button { display:grid; grid-template-columns:1fr auto; gap:8px; align-items:end; }
+    button { border:none; border-radius:14px; padding:11px 15px; background:var(--blue); color:#fff; cursor:pointer; font-weight:700; letter-spacing:.01em; box-shadow:0 8px 18px rgba(49,95,130,.22); }
+    button.secondary { background:#fff; color:var(--ink); border:1px solid var(--line); box-shadow:none; }
+    button.orange { background:var(--orange); } button.teal { background:var(--teal); } button.red { background:var(--red); }
+    .actions { display:flex; gap:10px; margin-top:18px; flex-wrap:wrap; }
+    pre { margin:0; padding:16px; background:#101827; color:#d8e4f2; border-radius:16px; min-height:260px; max-height:580px; overflow:auto; font-size:12px; line-height:1.5; }
+    .jobs { display:grid; gap:10px; max-height:190px; overflow:auto; margin-bottom:14px; }
+    .job { border:1px solid var(--line); border-radius:16px; padding:10px 12px; background:rgba(255,255,255,.7); cursor:pointer; }
+    .job strong { display:block; font-size:14px; } .job small { color:var(--muted); }
+    .status { display:inline-block; border-radius:999px; padding:2px 8px; font-size:12px; margin-left:8px; background:#eef2f7; }
+    .status.running { background:#fff1d6; color:#8a5700; } .status.completed { background:#ddf4e8; color:#176b43; } .status.failed { background:#ffe2e2; color:#9c2d2d; }
+    .hint { font-size:13px; color:var(--muted); line-height:1.55; margin:8px 0 0; }
+    .field-note { margin-top:6px; padding:8px 10px; border-left:3px solid rgba(49,95,130,.32); background:rgba(255,255,255,.52); border-radius:10px; }
+    .output-note { margin-top:14px; padding:12px 14px; border:1px dashed rgba(49,95,130,.35); border-radius:14px; background:rgba(255,255,255,.55); color:#4b5d72; font-size:13px; line-height:1.55; }
+    .gallery-controls { display:grid; grid-template-columns:1fr auto; gap:10px; }
+    .gallery { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:14px; margin-top:18px; max-height:720px; overflow:auto; padding-right:4px; }
+    .file { border:1px solid var(--line); border-radius:18px; background:rgba(255,255,255,.78); overflow:hidden; }
+    .file img { width:100%; display:block; background:white; border-bottom:1px solid var(--line); }
+    .file .meta { padding:10px 12px; font-size:12px; color:var(--muted); word-break:break-all; }
+    .file a, .artifact-links a { color:var(--blue); text-decoration:none; font-weight:700; }
+    .artifact-summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(110px,1fr)); gap:10px; margin-top:14px; }
+    .artifact-chip { border:1px solid var(--line); border-radius:14px; padding:10px 12px; background:rgba(255,255,255,.72); color:#475467; }
+    .artifact-chip strong { display:block; color:var(--ink); font-size:18px; }
+    details.artifact-list { margin-top:12px; border:1px solid var(--line); border-radius:16px; background:rgba(255,255,255,.72); padding:10px 12px; }
+    details.artifact-list summary { cursor:pointer; color:var(--blue); font-weight:700; }
+    .artifact-links { columns:2; column-gap:22px; margin-top:10px; font-size:12px; }
+    .artifact-links a { display:block; break-inside:avoid; margin-bottom:6px; word-break:break-all; color:#475467; font-weight:400; }
+    .env-status { margin-top:8px; color:#475467; font-size:13px; }
+    @media (max-width:1080px) { main { grid-template-columns:1fr; } header { display:block; } .pill { display:inline-block; margin-top:16px; } }
+    @media (max-width:720px) { header, main { padding-left:18px; padding-right:18px; } .grid2,.grid3,.input-with-button { grid-template-columns:1fr; } h1 { font-size:30px; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>LLM-DFT 本地控制台</h1>
+      <div class="subtitle">从网页启动仿真、8组机制实验、extended 可视化分析，并直接浏览生成的图片。核心 Python 流程保持不变，前端只是把命令行收进一个可操作的仪表盘。</div>
+    </div>
+    <div class="pill" id="rootPill">Project Root</div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>运行流程</h2>
+      <div class="tabs">
+        <button class="tab active" data-tab="single">单次实验</button>
+        <button class="tab" data-tab="batch">8组正式实验</button>
+        <button class="tab" data-tab="vis">生成可视化</button>
+        <button class="tab" data-tab="env">环境配置</button>
+        <button class="tab" data-tab="gallery">输出浏览</button>
+      </div>
+      <div class="body">
+        <div class="panel active" id="single">
+          <div class="grid2">
+            <div><label>输入 CSV</label><select id="single_input_csv"></select><p class="hint field-note">选择仿真数据源。50-50正式样本通常选 fixed_prior_no_subject_id 版本。</p></div>
+            <div><label>AI 模式</label><select id="single_ai_mode"><option>rule</option><option>llm</option></select><p class="hint field-note">rule 不调用外部模型；llm 会读取 .env 并真实调用模型 API。</p></div>
+          </div>
+          <div class="grid3">
+            <div><label>LLM Provider</label><select id="single_llm_provider"><option value="">auto</option><option>deepseek</option><option>minimax_openai</option><option>minimax_anthropic</option></select><p class="hint field-note">auto 会沿用后端 key 优先级。</p></div>
+            <div><label>实验模式</label><select id="single_experiment_mode"><option>human_only</option><option>attention_only</option><option>evaluation_only</option><option selected>full_ai</option></select><p class="hint field-note">HO/AO/EO/FA：无AI、注意路径、评价路径、完整AI。</p></div>
+            <div><label>情境</label><select id="single_scenario_name"><option>wellbeing_default</option><option>wellbeing_high_conflict</option><option>career_paths_example</option><option>auto</option></select><p class="hint field-note">wellbeing_default 是低冲突；wellbeing_high_conflict 是高冲突。</p></div>
+          </div>
+          <div class="grid3">
+            <div><label>起始 subject</label><input id="single_subject_start" value="1"><p class="hint field-note">从预处理后第几行开始，1 表示第一位 subject。</p></div>
+            <div><label>最大样本数</label><input id="single_max_subjects" value="10"><p class="hint field-note">只运行前 N 个样本；0 表示全部样本。</p></div>
+            <div><label>最大轮次</label><input id="single_max_rounds" value="25"><p class="hint field-note">每个 subject 最多迭代的 DFT 轮次。</p></div>
+          </div>
+          <div class="grid3">
+            <div><label>线程数</label><input id="single_num_workers" value="2"></div>
+            <div><label>反馈模式</label><select id="single_feedback_mode"><option>engineering</option><option>paper</option></select></div>
+            <div><label>不确定性模式</label><select id="single_uncertainty_mode"><option>legacy</option><option>paper_aligned</option></select></div>
+          </div>
+          <div class="grid2">
+            <div><label>属性映射版本</label><select id="single_mapping_profile_version"><option>equal_weight</option><option selected>theory_weighted</option><option>resource_light</option></select></div>
+            <div><label>.env 文件</label><input id="single_env_file" value=".env"><p class="hint field-note">前端“环境配置”页可直接查看和修改该文件。</p></div>
+          </div>
+          <div class="output-note">单次实验输出会自动写入 <code>outputs/outputN_模型标签/</code>，包含 <code>final_results/</code>、<code>trajectory_logs/</code>、<code>ai_logs/</code>、<code>analysis/</code> 等目录。</div>
+          <div class="actions"><button onclick="runSingle()">运行单次实验</button><button class="secondary" onclick="fillFormalSingle()">填入50-50正式参数</button></div>
+        </div>
+
+        <div class="panel" id="batch">
+          <p class="hint">按 low/high conflict × HO/AO/EO/FA 顺序依次运行 8 个条件。每一组仍会调用原始 <code>main.py</code>，并自动生成新的 <code>outputs/outputN_...</code> 文件夹。</p>
+          <div class="grid2">
+            <div><label>输入 CSV</label><select id="batch_input_csv"></select><p class="hint field-note">8组实验应使用同一个 CSV，以保证不同机制组是同一批 subjects。</p></div>
+            <div><label>AI 模式</label><select id="batch_ai_mode"><option>rule</option><option selected>llm</option></select><p class="hint field-note">正式 LLM 实验选 llm；快速调试可先选 rule。</p></div>
+          </div>
+          <div class="grid3">
+            <div><label>LLM Provider</label><select id="batch_llm_provider"><option value="">auto</option><option selected>deepseek</option><option>minimax_openai</option><option>minimax_anthropic</option></select></div>
+            <div><label>最大样本数</label><input id="batch_max_subjects" value="100"></div>
+            <div><label>最大轮次</label><input id="batch_max_rounds" value="200"></div>
+          </div>
+          <div class="grid3">
+            <div><label>起始 subject</label><input id="batch_subject_start" value="1"></div>
+            <div><label>线程数</label><input id="batch_num_workers" value="8"></div>
+            <div><label>随机种子</label><input id="batch_random_seed" value="42"></div>
+          </div>
+          <div class="grid3">
+            <div><label>反馈模式</label><select id="batch_feedback_mode"><option selected>engineering</option><option>paper</option></select></div>
+            <div><label>不确定性模式</label><select id="batch_uncertainty_mode"><option>legacy</option><option selected>paper_aligned</option></select></div>
+            <div><label>属性映射版本</label><select id="batch_mapping_profile_version"><option>equal_weight</option><option selected>theory_weighted</option><option>resource_light</option></select></div>
+          </div>
+          <div class="output-note">批量实验会连续生成 8 个 <code>outputs/outputN_...</code> 文件夹。建议运行完成后把这 8 个文件夹整理到同一个根目录，例如 <code>outputs/50-50-engineer-way/</code>，再进入“生成可视化”。</div>
+          <div class="actions"><button class="orange" onclick="runBatch8()">运行8组实验</button></div>
+        </div>
+
+        <div class="panel" id="vis">
+          <p class="hint">运行 <code>vis_analysis/run_vis_analysis_extended.py</code>，用于把已有 8 个输出文件夹汇总成论文图、表和报告。这里不会重新跑仿真，只读取已有结果。</p>
+          <label>输入文件夹</label>
+          <div class="input-with-button"><input id="vis_input_root" value="outputs/50-50-engineer-way"><button class="secondary" onclick="chooseFolder('vis_input_root')">选择文件夹</button></div>
+          <p class="hint field-note">这里应放包含 8 个 run folder 的目录，例如 <code>output2...human_only</code> 到 <code>output9...full_ai</code>。</p>
+          <label>输出文件夹</label>
+          <div class="input-with-button"><input id="vis_output_dir" value="outputs/50-50-engineer-way/vis_analysis_extended_front"><button class="secondary" onclick="chooseFolder('vis_output_dir')">选择文件夹</button></div>
+          <p class="hint field-note">生成后的论文图在该目录的 <code>figures/</code>，汇总 CSV 在 <code>csv/</code>，表格在 <code>tables/</code>，报告在 <code>report/</code>。</p>
+          <div class="grid2">
+            <div><label>固定 prior label CSV</label><select id="vis_prior_label_csv"></select><p class="hint field-note">用于把 weak/strong prior 固定回 subject 层面。</p></div>
+            <div><label>Prior group 字段</label><input id="vis_prior_group_col" value="prior_group_fixed"><p class="hint field-note">主分析默认使用 <code>prior_group_fixed</code>。</p></div>
+          </div>
+          <div class="actions"><button class="teal" onclick="runVis()">生成可视化</button><button class="secondary" onclick="fillFormalVis()">填入v4正式参数</button></div>
+        </div>
+
+        <div class="panel" id="env">
+          <p class="hint">这里直接编辑项目根目录的 <code>.env</code>。保存前会自动备份旧文件。注意：API key 会明文显示，本页面只建议在本机使用。</p>
+          <div class="output-note" id="envStatus">尚未读取 .env。</div>
+          <label>.env 内容</label>
+          <textarea id="envText" spellcheck="false"></textarea>
+          <div class="actions"><button onclick="loadEnv()">重新读取 .env</button><button class="teal" onclick="saveEnv()">保存 .env</button></div>
+          <p class="hint field-note">常用字段示例：<code>AI_MODE</code>、<code>DEEPSEEK_API_KEY</code>、<code>DEEPSEEK_MODEL</code>、<code>MAX_SUBJECTS</code>、<code>NUM_WORKERS</code>、<code>LLM_TEMPERATURE</code>、<code>LLM_MAX_CONCURRENCY</code>。</p>
+        </div>
+
+        <div class="panel" id="galleryPanel">
+          <div class="gallery-controls"><input id="gallery_root" value="outputs/50-50-engineer-way/vis_analysis_extended_v4" /><button onclick="loadGallery()">刷新</button></div>
+          <p class="hint">这里只预览图片 PNG。PDF、CSV、MD、TXT、JSON 不展开展示，只显示数量和可展开清单，避免页面被表格和报告文件刷屏。</p>
+          <div id="artifactSummary" class="artifact-summary"></div>
+          <details class="artifact-list"><summary>查看非图片文件清单</summary><div class="artifact-links" id="artifactLinks"></div></details>
+          <div class="gallery" id="gallery"></div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="card">
+      <h2>任务与日志</h2>
+      <div class="body">
+        <div class="jobs" id="jobs"></div>
+        <div class="actions" style="margin-top:0;margin-bottom:12px"><button class="secondary" onclick="refreshJobs()">刷新任务</button><button class="red" onclick="stopCurrentJob()">停止当前任务</button></div>
+        <pre id="log">等待任务启动...</pre>
+      </div>
+    </aside>
+  </main>
+
+<script>
+let currentJobId = null;
+function $(id){ return document.getElementById(id); }
+function val(id){ return $(id).value.trim(); }
+async function api(path, payload){
+  const init = payload === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)};
+  const res = await fetch(path, init);
+  const data = await res.json();
+  if(!res.ok || data.ok === false) throw new Error(data.error || res.statusText);
+  return data;
+}
+function fillSelect(id, rows, prefer){
+  const el=$(id); el.innerHTML='';
+  rows.forEach(r=>{ const opt=document.createElement('option'); opt.value=r.path; opt.textContent=r.path; if(prefer && r.path.includes(prefer)) opt.selected=true; el.appendChild(opt); });
+}
+async function init(){
+  const options=await api('/api/options');
+  $('rootPill').textContent=options.project_root;
+  fillSelect('single_input_csv',options.data_sources,'fixed_prior_no_subject_id');
+  fillSelect('batch_input_csv',options.data_sources,'fixed_prior_no_subject_id');
+  fillSelect('vis_prior_label_csv',options.data_sources,'prior_labels_seq_1_100');
+  document.querySelectorAll('.tab').forEach(btn=>btn.addEventListener('click',()=>switchTab(btn.dataset.tab)));
+  refreshJobs(); loadGallery(); loadEnv();
+  setInterval(refreshJobs,2500); setInterval(refreshCurrentLog,1800);
+}
+function switchTab(name){
+  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+  document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
+  if(name==='gallery') $('galleryPanel').classList.add('active'); else $(name).classList.add('active');
+}
+function singlePayload(prefix){
+  return {input_csv:val(prefix+'_input_csv'), ai_mode:val(prefix+'_ai_mode'), llm_provider:val(prefix+'_llm_provider'), experiment_mode:val(prefix+'_experiment_mode'), scenario_name:val(prefix+'_scenario_name'), subject_start:val(prefix+'_subject_start'), max_subjects:val(prefix+'_max_subjects'), max_rounds:val(prefix+'_max_rounds'), num_workers:val(prefix+'_num_workers'), feedback_mode:val(prefix+'_feedback_mode'), uncertainty_mode:val(prefix+'_uncertainty_mode'), mapping_profile_version:val(prefix+'_mapping_profile_version'), env_file:val(prefix+'_env_file') || '.env'};
+}
+function batchPayload(){
+  return {input_csv:val('batch_input_csv'), ai_mode:val('batch_ai_mode'), llm_provider:val('batch_llm_provider'), subject_start:val('batch_subject_start'), max_subjects:val('batch_max_subjects'), max_rounds:val('batch_max_rounds'), num_workers:val('batch_num_workers'), random_seed:val('batch_random_seed'), feedback_mode:val('batch_feedback_mode'), uncertainty_mode:val('batch_uncertainty_mode'), mapping_profile_version:val('batch_mapping_profile_version'), env_file:'.env'};
+}
+async function runSingle(){ const data=await api('/api/run-main', singlePayload('single')); currentJobId=data.job.id; await refreshJobs(); await refreshCurrentLog(); }
+async function runBatch8(){ const data=await api('/api/run-batch8', batchPayload()); currentJobId=data.job.id; await refreshJobs(); await refreshCurrentLog(); }
+async function runVis(){ const data=await api('/api/run-vis-extended',{input_root:val('vis_input_root'), output_dir:val('vis_output_dir'), prior_label_csv:val('vis_prior_label_csv'), prior_group_col:val('vis_prior_group_col')}); currentJobId=data.job.id; await refreshJobs(); await refreshCurrentLog(); }
+async function chooseFolder(targetId){
+  const data = await api('/api/select-folder', {initial: val(targetId)});
+  if(data.selected){ $(targetId).value = data.project_relative || data.selected; }
+  else if(data.error){ alert('文件夹选择失败：' + data.error); }
+}
+async function loadEnv(){
+  const data=await api('/api/env');
+  $('envText').value=data.text || '';
+  $('envStatus').textContent = data.exists ? `当前读取：${data.path}。来源：${data.source}` : `当前没有 .env，已显示 ${data.source || '空模板'}；点击保存会创建 .env。`;
+}
+async function saveEnv(){
+  const data=await api('/api/save-env',{text:$('envText').value});
+  $('envStatus').textContent = `已保存 ${data.path}，时间 ${data.saved_at}` + (data.backup ? `；旧文件已备份为 ${data.backup}` : '。');
+}
+async function refreshJobs(){
+  const data=await api('/api/jobs'); const box=$('jobs'); box.innerHTML='';
+  data.jobs.forEach(j=>{ const div=document.createElement('div'); div.className='job'; div.onclick=()=>{currentJobId=j.id; refreshCurrentLog();}; div.innerHTML=`<strong>${j.name}<span class="status ${j.status}">${j.status}</span></strong><small>${j.created_at} · ${j.kind} · ${j.id}</small>`; box.appendChild(div); });
+  if(!currentJobId && data.jobs.length) currentJobId=data.jobs[0].id;
+}
+async function refreshCurrentLog(){ if(!currentJobId) return; const data=await api('/api/job?id='+encodeURIComponent(currentJobId)); $('log').textContent=data.job.log || data.job.log_tail || ''; }
+async function stopCurrentJob(){ if(!currentJobId) return; await api('/api/stop-job',{id:currentJobId}); await refreshJobs(); await refreshCurrentLog(); }
+async function loadGallery(){
+  const data=await api('/api/gallery?root='+encodeURIComponent(val('gallery_root')));
+  const box=$('gallery'); const summary=$('artifactSummary'); const links=$('artifactLinks');
+  box.innerHTML=''; summary.innerHTML=''; links.innerHTML='';
+  const pngs=data.files.filter(f=>f.suffix==='.png'); const others=data.files.filter(f=>f.suffix!=='.png');
+  const counts={PNG:pngs.length, PDF:0, CSV:0, MD:0, TXT:0, JSON:0};
+  others.forEach(f=>{ const key=f.suffix.replace('.','').toUpperCase(); if(counts[key]!==undefined) counts[key] += 1; });
+  Object.entries(counts).forEach(([k,v])=>{ const chip=document.createElement('div'); chip.className='artifact-chip'; chip.innerHTML=`<strong>${v}</strong>${k} 文件`; summary.appendChild(chip); });
+  pngs.forEach(f=>{ const div=document.createElement('div'); div.className='file'; div.innerHTML=`<a href="${f.url}" target="_blank"><img src="${f.url}" loading="lazy"></a><div class="meta"><a href="${f.url}" target="_blank">${f.name}</a><br>${f.folder}<br>${Math.round(f.size/1024)} KB · ${f.mtime}</div>`; box.appendChild(div); });
+  others.forEach(f=>{ const a=document.createElement('a'); a.href=f.url; a.target='_blank'; a.textContent=`${f.suffix.toUpperCase()} · ${f.relative}`; links.appendChild(a); });
+  if(!pngs.length){ box.innerHTML='<p class="hint">当前目录下没有 PNG 图片可预览。</p>'; }
+  if(!others.length){ links.innerHTML='<span class="hint">当前目录下没有非图片文件。</span>'; }
+}
+function fillFormalSingle(){
+  $('single_ai_mode').value='llm'; $('single_llm_provider').value='deepseek'; $('single_experiment_mode').value='full_ai'; $('single_scenario_name').value='wellbeing_default';
+  $('single_subject_start').value='1'; $('single_max_subjects').value='100'; $('single_max_rounds').value='200'; $('single_num_workers').value='8';
+  $('single_feedback_mode').value='engineering'; $('single_uncertainty_mode').value='paper_aligned'; $('single_mapping_profile_version').value='theory_weighted';
+}
+function fillFormalVis(){
+  $('vis_input_root').value='outputs/50-50-engineer-way';
+  $('vis_output_dir').value='outputs/50-50-engineer-way/vis_analysis_extended_v4';
+  $('gallery_root').value='outputs/50-50-engineer-way/vis_analysis_extended_v4';
+}
+init().catch(err=>{ $('log').textContent='初始化失败：'+err.message; });
+</script>
+</body>
+</html>

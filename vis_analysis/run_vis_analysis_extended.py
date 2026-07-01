@@ -133,11 +133,11 @@ OPTION_SHORT = {
 }
 
 ATTRIBUTE_SHORT = {
-    "health": "H",
-    "social": "S",
-    "achievement": "A",
-    "emotion": "E",
-    "resource": "R",
+    "health": "Health",
+    "social": "Social",
+    "achievement": "Achievement",
+    "emotion": "Emotion",
+    "resource": "Resource",
 }
 
 FALLBACK_COLOR = "#999999"
@@ -348,6 +348,22 @@ def _save_fig(fig: plt.Figure, stem: Path) -> tuple[Path, Path]:
     fig.savefig(png, dpi=300, bbox_inches="tight")
     fig.savefig(pdf, dpi=300, bbox_inches="tight")
     plt.close(fig)
+    return png, pdf
+
+
+def _save_fig_no_title(fig: plt.Figure, stem: Path) -> tuple[Path, Path]:
+    """Save a title-free duplicate while preserving the live figure state."""
+    png = stem.with_name(f"{stem.name}_no_title").with_suffix(".png")
+    pdf = stem.with_name(f"{stem.name}_no_title").with_suffix(".pdf")
+    original_titles = [ax.get_title() for ax in fig.axes]
+    try:
+        for ax in fig.axes:
+            ax.set_title("")
+        fig.savefig(png, dpi=300, bbox_inches="tight")
+        fig.savefig(pdf, dpi=300, bbox_inches="tight")
+    finally:
+        for ax, title in zip(fig.axes, original_titles):
+            ax.set_title(title)
     return png, pdf
 
 
@@ -2861,7 +2877,9 @@ def _appendix_dashboards(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_id
         labels = [m for m in MODE_ORDER if not d[d["experiment_mode"] == m].empty]
         if groups:
             positions = list(np.arange(1, len(labels) + 1))
-            axes[0].boxplot(groups, labels=labels, showfliers=False)
+            axes[0].boxplot(groups, tick_labels=labels, showfliers=False)
+            axes[0].set_xticks(np.arange(1, len(labels) + 1))
+            axes[0].set_xticklabels([_short_label(m, "mode") for m in labels], rotation=0, ha="center")
             _safe_violinplot(
                 ax=axes[1],
                 groups=groups,
@@ -2921,6 +2939,7 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
         ax.set_yticklabels([_short_label(i, "mode") for i in p1.index])
         ax.set_title(f"{_pretty_label(metric)}: Mode X Scenario")
         fig.colorbar(im, ax=ax)
+        _save_fig_no_title(fig, dirs["fig_heat"] / f"figA4_mode_scenario_heatmap_{metric}")
         png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_mode_scenario_heatmap_{metric}")
         _save_csv(p1.reset_index().rename(columns={"experiment_mode": "row"}), dirs["csv"] / f"figA4_mode_scenario_heatmap_{metric}_data.csv")
         fig_idx.append(
@@ -2948,6 +2967,7 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
             ax.set_yticklabels([_short_label(i, "mode") for i in p2.index])
             ax.set_title(f"{_pretty_label(metric)}: Mode X Prior")
             fig.colorbar(im, ax=ax)
+            _save_fig_no_title(fig, dirs["fig_heat"] / f"figA4_mode_prior_heatmap_{metric}")
             png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_mode_prior_heatmap_{metric}")
             _save_csv(p2.reset_index().rename(columns={"experiment_mode": "row"}), dirs["csv"] / f"figA4_mode_prior_heatmap_{metric}_data.csv")
             fig_idx.append(
@@ -2981,6 +3001,7 @@ def _heatmaps(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[dic
             ax.set_yticklabels([_short_label(i, "scenario") for i in p3.index])
             ax.set_title(f"{_pretty_label(metric)}: Scenario X Prior | {_short_label(mode, 'mode')}")
             fig.colorbar(im, ax=ax)
+            _save_fig_no_title(fig, dirs["fig_heat"] / f"figA4_scenario_prior_within_mode_{mode}_{metric}")
             png, pdf = _save_fig(fig, dirs["fig_heat"] / f"figA4_scenario_prior_within_mode_{mode}_{metric}")
             tmp = p3.reset_index().rename(columns={"scenario_group": "row"})
             tmp["mode"] = mode
@@ -3028,6 +3049,7 @@ def _diagnostics(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[
     ax.set_yticklabels(corr.index)
     ax.set_title("Correlation Heatmap")
     fig.colorbar(im, ax=ax)
+    _save_fig_no_title(fig, dirs["fig_diag"] / "figA5_correlation_heatmap")
     png, pdf = _save_fig(fig, dirs["fig_diag"] / "figA5_correlation_heatmap")
     fig_idx.append(
         {
@@ -3111,6 +3133,7 @@ def _diagnostics(subject_df: pd.DataFrame, dirs: dict[str, Path], fig_idx: list[
         _label_metric_axis(ax, x, y)
         ax.legend(fontsize=10)
         ax.grid(alpha=0.2, linestyle="--")
+        _save_fig_no_title(fig, dirs["fig_diag_scatter"] / stem_name)
         png, pdf = _save_fig(fig, dirs["fig_diag_scatter"] / stem_name)
         csv_path = dirs["csv"] / f"{stem_name}_data.csv"
         _save_csv(data, csv_path)
@@ -3304,6 +3327,7 @@ def _attribute_option_figures(
             _label_metric_axis(ax, "round_t", "mean W_t_h")
             ax.grid(alpha=0.2, linestyle="--")
         axes[1].legend(fontsize=10)
+        _save_fig_no_title(fig, dirs["fig_appendix_attr"] / "attribute_attention_weight_trajectory")
         png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_attention_weight_trajectory")
         fig_idx.append(
             {
@@ -3327,6 +3351,7 @@ def _attribute_option_figures(
         ax.set_yticklabels([_short_label(i, "mode") for i in piv.index])
         ax.set_title("Attribute Attention Shift Heatmap")
         fig.colorbar(im, ax=ax)
+        _save_fig_no_title(fig, dirs["fig_appendix_attr"] / "attribute_attention_shift_heatmap")
         png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_attention_shift_heatmap")
         fig_idx.append(
             {
@@ -3371,6 +3396,7 @@ def _attribute_option_figures(
             ax.set_yticklabels([_short_label(i, "mode") for i in piv.index])
             ax.set_title("Confidence-weighted Attention Pull by Attribute")
             fig.colorbar(im, ax=ax)
+            _save_fig_no_title(fig, dirs["fig_appendix_attr"] / "attribute_confidence_gate_plot")
             png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_confidence_gate_plot")
             fig_idx.append(
                 {
@@ -3399,6 +3425,7 @@ def _attribute_option_figures(
         ax.set_yticklabels([_short_label(i, "mode") for i in piv.index])
         ax.set_title("Low vs High Attribute Difference Heatmap")
         fig.colorbar(im, ax=ax)
+        _save_fig_no_title(fig, dirs["fig_appendix_attr"] / "attribute_low_high_difference_heatmap")
         png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_low_high_difference_heatmap")
         fig_idx.append(
             {
@@ -3445,6 +3472,7 @@ def _attribute_option_figures(
             ax.set_yticklabels([_short_label(i, "mode") for i in piv.index])
             ax.set_title("Weak vs Strong Attribute Difference Heatmap")
             fig.colorbar(im, ax=ax)
+            _save_fig_no_title(fig, dirs["fig_appendix_attr"] / "attribute_weak_strong_difference_heatmap")
             png, pdf = _save_fig(fig, dirs["fig_appendix_attr"] / "attribute_weak_strong_difference_heatmap")
             fig_idx.append(
                 {

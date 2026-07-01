@@ -251,6 +251,59 @@ Viewer interactions:
   - `S`: switch to `Subject View`
   - `G`: switch to `Global View`
 
+### 4.3.1 Optional Local Web Front Console
+
+All original command-line usage remains unchanged. For example, the following commands are still the default way to run simulations:
+
+```bash
+.\.venv\Scripts\python main.py --ai-mode rule
+.\.venv\Scripts\python main.py --ai-mode llm --llm-provider deepseek
+.\.venv\Scripts\python vis_main.py
+```
+
+If you prefer a browser-based workflow, the project also provides a lightweight local web console under `front/`. It starts a local backend service and opens a browser page. From that page, you can still launch `main.py`, run the 8-condition batch, run extended visualization analysis, and browse generated images.
+
+Recommended front-console launch methods:
+
+```bash
+.\start_front.bat
+```
+
+or:
+
+```bash
+.\.venv\Scripts\python main.py --front
+```
+
+or:
+
+```bash
+.\.venv\Scripts\python start_front.py
+```
+
+The browser opens automatically at:
+
+```text
+http://127.0.0.1:8765/
+```
+
+Useful variants:
+
+```bash
+.\.venv\Scripts\python main.py --front --front-port 8777
+.\.venv\Scripts\python main.py --front --front-no-browser
+```
+
+The web console can:
+- Run a single `main.py` simulation.
+- Run the 8-condition low/high conflict x mechanism batch.
+- Run `vis_analysis/run_vis_analysis_extended.py`.
+- Preview generated PNG figures under `outputs/`.
+- List PDF/CSV/JSON/MD/TXT outputs without expanding them on the page.
+- Show task status and live command logs.
+
+See `front/README.md` for EXE packaging notes and detailed usage.
+
 ### 4.4 Preparing .env, Only Needed for llm
 
 Copy the template:

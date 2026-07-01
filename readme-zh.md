@@ -250,6 +250,59 @@ LLM_RATE_LIMIT_WAIT_SEC=8.0
   - `S`：切到 `Subject View`
   - `G`：切到 `Global View`
 
+### 4.3.1 可选网页前端控制台
+
+原来的命令行用法全部保留不变。例如，下面这些仍然是默认运行方式：
+
+```bash
+.\.venv\Scripts\python main.py --ai-mode rule
+.\.venv\Scripts\python main.py --ai-mode llm --llm-provider deepseek
+.\.venv\Scripts\python vis_main.py
+```
+
+如果希望通过浏览器完成操作，可以使用项目新增的本地网页前端控制台。它会启动一个本地后端服务并自动打开网页；在网页中仍然可以启动 `main.py` 仿真、8组正式实验、extended 可视化分析，并浏览生成的图片结果。
+
+推荐启动方式：
+
+```bash
+.\start_front.bat
+```
+
+或者：
+
+```bash
+.\.venv\Scripts\python main.py --front
+```
+
+也可以使用专用 Python 入口：
+
+```bash
+.\.venv\Scripts\python start_front.py
+```
+
+启动后会自动打开：
+
+```text
+http://127.0.0.1:8765/
+```
+
+常用变体：
+
+```bash
+.\.venv\Scripts\python main.py --front --front-port 8777
+.\.venv\Scripts\python main.py --front --front-no-browser
+```
+
+网页前端支持：
+- 启动单次 `main.py` 仿真实验；
+- 启动 low/high conflict × 四种机制条件的 8 组批量实验；
+- 启动 `vis_analysis/run_vis_analysis_extended.py` 生成论文图表；
+- 预览 `outputs/` 下生成的 PNG 图片；
+- 仅列出 PDF、CSV、JSON、MD、TXT 文件，不在页面中展开；
+- 查看后台任务状态和实时命令日志。
+
+EXE 打包方式和更多说明见 `front/README.md`。
+
 ### 4.4 .env 准备（仅 llm 需要）
 
 复制模板：
