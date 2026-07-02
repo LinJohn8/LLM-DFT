@@ -1,9 +1,9 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>LLM-DFT 本地控制台</title>
+  <title>LLM-DFT-JFSim 本地控制台</title>
   <style>
     :root {
       --ink:#18212f; --muted:#667085; --line:#d9e0ea; --paper:rgba(255,255,255,.9);
@@ -76,7 +76,7 @@
 <body>
   <header>
     <div>
-      <h1>LLM-DFT 本地控制台</h1>
+      <h1>LLM-DFT-JFSim 本地控制台</h1>
       <div class="subtitle">从网页启动仿真、8组机制实验、extended 可视化分析，并直接浏览生成的图片。核心 Python 流程保持不变，前端只是把命令行收进一个可操作的仪表盘。</div>
     </div>
     <div class="pill" id="rootPill">Project Root</div>
@@ -277,3 +277,4 @@ init().catch(err=>{ $('log').textContent='初始化失败：'+err.message; });
 </script>
 </body>
 </html>
+

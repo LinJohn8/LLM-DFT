@@ -1,4 +1,4 @@
-# LLM-DFT Front Console
+﻿# LLM-DFT-JFSim Front Console
 
 这是 LLM-DFT 项目的本地 Web 控制台。它不替代 `main.py`、`vis_analysis/run_vis_analysis_extended.py` 或已有可视化脚本，只是在浏览器中提供一个统一入口。
 
@@ -118,3 +118,4 @@ python vis_analysis\run_vis_analysis_extended.py ...
 - 前端只允许浏览项目目录内的文件，避免误读系统文件。
 - 关闭前端服务请在启动终端按 `Ctrl+C`。
 - 该前端不修改核心仿真逻辑，也不修改已有输出文件，除非你在网页中选择覆盖某个可视化输出目录。
+

@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import json
@@ -350,7 +350,7 @@ INDEX_HTML = r"""
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>LLM-DFT 控制台</title>
+  <title>LLM-DFT-JFSim 控制台</title>
   <style>
     :root { --ink:#18212f; --muted:#667085; --line:#d9e0ea; --paper:rgba(255,255,255,.88); --blue:#315f82; --teal:#2f7f73; --orange:#b9783a; --red:#a75d5d; --bg1:#f4efe6; --bg2:#e7f0ef; --shadow:0 18px 55px rgba(25,37,52,.12); }
     * { box-sizing: border-box; }
@@ -400,7 +400,7 @@ INDEX_HTML = r"""
   </style>
 </head>
 <body>
-  <header><div><h1>LLM-DFT 本地控制台</h1><div class="subtitle">从网页启动仿真、8组机制实验、extended 可视化分析，并直接浏览生成的 PNG/PDF/CSV。核心 Python 流程保持不变，前端只是把命令行收进一个仪表盘。</div></div><div class="pill" id="rootPill">Project Root</div></header>
+  <header><div><h1>LLM-DFT-JFSim 本地控制台</h1><div class="subtitle">从网页启动仿真、8组机制实验、extended 可视化分析，并直接浏览生成的 PNG/PDF/CSV。核心 Python 流程保持不变，前端只是把命令行收进一个仪表盘。</div></div><div class="pill" id="rootPill">Project Root</div></header>
   <main>
     <section class="card">
       <h2>运行流程</h2>
@@ -626,7 +626,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, open_browser:
     os.chdir(PROJECT_ROOT)
     server = ThreadingHTTPServer((host, port), FrontHandler)
     url = f"http://{host}:{port}/"
-    print(f"LLM-DFT front console is running at {url}")
+    print(f"LLM-DFT-JFSim front console is running at {url}")
     print("Press Ctrl+C to stop the server.")
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
@@ -639,7 +639,7 @@ def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, open_browser:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="LLM-DFT local web console")
+    parser = argparse.ArgumentParser(description="LLM-DFT-JFSim local web console")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-browser", action="store_true", help="Do not open the browser automatically")
@@ -649,3 +649,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
