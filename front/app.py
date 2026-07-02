@@ -19,7 +19,17 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+FRONT_START_HTML = Path(__file__).resolve().with_name("start.html")
 FRONT_INDEX_HTML = Path(__file__).resolve().with_name("index.html")
+FRONT_GUIDE_HTML = Path(__file__).resolve().with_name("guide.html")
+FRONT_INFO_PAGES = {
+    "/about": "#overview",
+    "/about-data": "#data",
+    "/about-mechanism": "#mechanism",
+    "/about-trajectory": "#trajectory",
+    "/about-llm": "#llm",
+    "/about-output": "#output",
+}
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 
@@ -472,19 +482,57 @@ class FrontHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length).decode("utf-8")
         return json.loads(raw or "{}")
 
+    def _serve_html(self, path: Path, fallback: str = "", inject_tab: str = "") -> None:
+        if path.exists():
+            text = path.read_text(encoding="utf-8", errors="replace")
+        else:
+            text = fallback
+        if inject_tab:
+            script = (
+                "\n<script>\n"
+                "window.addEventListener('load', function(){\n"
+                f"  var targetTab = {json.dumps(inject_tab)};\n"
+                "  if (targetTab && typeof switchTab === 'function') {\n"
+                "    setTimeout(function(){ switchTab(targetTab); }, 120);\n"
+                "  }\n"
+                "});\n"
+                "</script>\n"
+            )
+            text = text.replace("</body>", script + "</body>")
+        body = text.encode("utf-8")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _redirect(self, location: str) -> None:
+        body = f"Redirecting to {location}".encode("utf-8")
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header("Location", location)
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:  # noqa: N802
         try:
             parsed = urlparse(self.path)
             if parsed.path == "/":
-                if FRONT_INDEX_HTML.exists():
-                    body = FRONT_INDEX_HTML.read_bytes()
-                else:
-                    body = INDEX_HTML.encode("utf-8")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._serve_html(FRONT_START_HTML)
+                return
+            if parsed.path == "/index":
+                tab = parse_qs(parsed.query).get("tab", [""])[0]
+                self._serve_html(FRONT_INDEX_HTML, fallback=INDEX_HTML, inject_tab=tab)
+                return
+            if parsed.path == "/guide":
+                self._serve_html(FRONT_GUIDE_HTML)
+                return
+            if parsed.path in FRONT_INFO_PAGES:
+                self._redirect("/guide" + FRONT_INFO_PAGES[parsed.path])
                 return
             if parsed.path == "/api/options":
                 self._json({"ok": True, "project_root": str(PROJECT_ROOT), "data_sources": _list_data_sources(), "output_roots": _list_output_roots()})

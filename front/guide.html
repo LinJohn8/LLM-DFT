@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>功能说明中心 - LLM-DFT Simulator</title>
+  <style>
+    :root {
+      --ink: #172231;
+      --muted: #5f6f82;
+      --line: #d8e0ea;
+      --paper: rgba(255, 255, 255, 0.9);
+      --blue: #315f83;
+      --teal: #2f7f73;
+      --orange: #b96f32;
+      --shadow: 0 18px 55px rgba(25, 37, 52, 0.12);
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      color: var(--ink);
+      font-family: "Microsoft YaHei", "Times New Roman", serif;
+      background:
+        radial-gradient(circle at 10% 8%, rgba(255, 255, 255, 0.9), transparent 28%),
+        radial-gradient(circle at 88% 12%, rgba(189, 213, 211, 0.8), transparent 30%),
+        linear-gradient(135deg, #f5efe5 0%, #e6efef 48%, #f4f7f4 100%);
+    }
+    a { color: inherit; text-decoration: none; }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 34px 26px 70px; }
+    .top {
+      position: sticky;
+      top: 0;
+      z-index: 5;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding: 14px 0 18px;
+      backdrop-filter: blur(16px);
+    }
+    .brand { font-weight: 800; letter-spacing: 0.02em; }
+    .nav { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+    .nav a {
+      border: 1px solid rgba(216, 224, 234, 0.95);
+      background: rgba(255, 255, 255, 0.72);
+      border-radius: 999px;
+      padding: 8px 12px;
+      color: #435468;
+      font-size: 13px;
+      transition: transform .16s ease, box-shadow .16s ease, background .16s ease;
+    }
+    .nav a:hover {
+      transform: translateY(-2px);
+      background: #fff;
+      box-shadow: 0 10px 26px rgba(25, 37, 52, 0.11);
+    }
+    .hero {
+      display: grid;
+      grid-template-columns: 1.25fr .75fr;
+      gap: 18px;
+      align-items: stretch;
+      margin: 12px 0 20px;
+    }
+    .hero-main, .toc, .section {
+      background: var(--paper);
+      border: 1px solid rgba(255, 255, 255, 0.86);
+      border-radius: 30px;
+      box-shadow: var(--shadow);
+    }
+    .hero-main { padding: 38px 42px; }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 8px 12px;
+      border-radius: 999px;
+      background: rgba(49, 95, 131, 0.09);
+      color: var(--blue);
+      font-weight: 700;
+      font-size: 13px;
+    }
+    h1 { margin: 18px 0 12px; font-size: 38px; line-height: 1.18; letter-spacing: -0.02em; }
+    .lead { color: var(--muted); line-height: 1.78; font-size: 16px; margin: 0; }
+    .toc { padding: 24px; }
+    .toc h2 { margin: 0 0 14px; font-size: 18px; }
+    .toc a {
+      display: grid;
+      grid-template-columns: 34px 1fr;
+      gap: 10px;
+      align-items: center;
+      padding: 10px 0;
+      border-top: 1px solid rgba(216, 224, 234, 0.75);
+      color: #3f4f61;
+    }
+    .toc a:first-of-type { border-top: 0; }
+    .num {
+      display: inline-flex;
+      width: 28px;
+      height: 28px;
+      align-items: center;
+      justify-content: center;
+      border-radius: 10px;
+      background: rgba(49, 95, 131, 0.09);
+      color: var(--blue);
+      font-weight: 800;
+      font-size: 12px;
+    }
+    .section {
+      scroll-margin-top: 92px;
+      margin-top: 18px;
+      padding: 32px 36px;
+    }
+    .content-layout {
+      display: grid;
+      grid-template-columns: 238px minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+    .side-toc {
+      position: sticky;
+      top: 84px;
+      z-index: 3;
+      background: rgba(255, 255, 255, 0.78);
+      border: 1px solid rgba(216, 224, 234, 0.95);
+      border-radius: 26px;
+      box-shadow: 0 14px 42px rgba(25, 37, 52, 0.10);
+      padding: 18px;
+      backdrop-filter: blur(18px);
+    }
+    .side-toc strong {
+      display: block;
+      margin: 0 0 12px;
+      color: #24364a;
+      font-size: 15px;
+      letter-spacing: 0.03em;
+    }
+    .side-toc a {
+      display: grid;
+      grid-template-columns: 30px 1fr;
+      gap: 9px;
+      align-items: center;
+      padding: 10px 8px;
+      border-radius: 15px;
+      color: #4d5e70;
+      font-size: 14px;
+      transition: background .16s ease, color .16s ease, transform .16s ease;
+    }
+    .side-toc a:hover {
+      transform: translateX(3px);
+      background: rgba(49, 95, 131, 0.08);
+      color: #21364c;
+    }
+    .side-toc .num {
+      width: 26px;
+      height: 26px;
+      border-radius: 9px;
+      font-size: 11px;
+    }
+    .content-main { min-width: 0; }
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 18px;
+      align-items: flex-start;
+      margin-bottom: 16px;
+    }
+    .section h2 { margin: 0; font-size: 28px; line-height: 1.25; }
+    .section p { color: var(--muted); line-height: 1.75; margin: 10px 0; }
+    .tag {
+      flex: 0 0 auto;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.68);
+      color: #536477;
+      border-radius: 999px;
+      padding: 8px 11px;
+      font-size: 13px;
+    }
+    .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 18px; }
+    .card {
+      border: 1px solid rgba(216, 224, 234, 0.9);
+      background: rgba(255, 255, 255, 0.68);
+      border-radius: 22px;
+      padding: 20px;
+    }
+    .card b { display: block; margin-bottom: 8px; color: #1f2d3c; }
+    .card span { color: var(--muted); line-height: 1.68; font-size: 14px; }
+    .matrix { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 18px; }
+    .mode {
+      border-radius: 20px;
+      padding: 18px;
+      color: #fff;
+      min-height: 118px;
+      box-shadow: 0 12px 26px rgba(25, 37, 52, 0.12);
+    }
+    .mode b { display: block; font-size: 22px; margin-bottom: 8px; }
+    .mode span { line-height: 1.62; opacity: .92; font-size: 14px; }
+    .ho { background: #315f83; }
+    .ao { background: #b96f32; }
+    .eo { background: #347968; }
+    .fa { background: #8f4f4b; }
+    .action-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 999px;
+      padding: 10px 15px;
+      background: #24364a;
+      color: #fff;
+      font-weight: 800;
+      box-shadow: 0 12px 24px rgba(36, 54, 74, 0.14);
+    }
+    .btn.alt { background: #2f7f73; }
+    .btn.light { background: rgba(255,255,255,.72); color: #3f4f61; border: 1px solid var(--line); box-shadow: none; }
+    code {
+      background: #eef3f6;
+      border: 1px solid rgba(216, 224, 234, 0.9);
+      border-radius: 8px;
+      padding: 2px 6px;
+      color: #34475a;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 13px;
+    }
+    @media (max-width: 960px) {
+      .hero { grid-template-columns: 1fr; }
+      .content-layout { grid-template-columns: 1fr; }
+      .side-toc { position: static; }
+      .cards { grid-template-columns: 1fr; }
+      .matrix { grid-template-columns: 1fr 1fr; }
+      .top { align-items: flex-start; flex-direction: column; }
+      h1 { font-size: 30px; }
+    }
+    @media (max-width: 600px) {
+      .wrap { padding: 22px 14px 48px; }
+      .hero-main, .toc, .section { border-radius: 24px; padding: 24px; }
+      .matrix { grid-template-columns: 1fr; }
+      .section-head { flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="/">LLM-DFT Simulator V1.0</a>
+      <nav class="nav" aria-label="说明页导航">
+        <a href="#overview">软件简介</a>
+        <a href="#data">数据与画像</a>
+        <a href="#mechanism">机制实验</a>
+        <a href="#trajectory">动态轨迹</a>
+        <a href="#llm">LLM配置</a>
+        <a href="#output">输出说明</a>
+        <a href="/index">进入控制台</a>
+      </nav>
+    </header>
+
+    <section class="hero">
+      <div class="hero-main">
+        <span class="eyebrow">功能说明中心</span>
+        <h1>把模型、数据、实验和图表放在同一条可复现流程里</h1>
+        <p class="lead">本页面集中说明 LLM-DFT 软件的核心设计：为什么要做主体画像、为什么要拆分 attention path 与 evaluation path、为什么要记录动态轨迹，以及如何使用 LLM 配置和结果输出。开始页中的说明入口会直接跳转到本页对应位置。</p>
+      </div>
+      <aside class="toc">
+        <h2>页面目录</h2>
+        <a href="#overview"><span class="num">01</span><span>软件总体简介</span></a>
+        <a href="#data"><span class="num">02</span><span>数据与主体画像</span></a>
+        <a href="#mechanism"><span class="num">03</span><span>机制拆分实验</span></a>
+        <a href="#trajectory"><span class="num">04</span><span>动态轨迹分析</span></a>
+        <a href="#llm"><span class="num">05</span><span>LLM接口与信号</span></a>
+        <a href="#output"><span class="num">06</span><span>输出文件与图表</span></a>
+      </aside>
+    </section>
+
+    <div class="content-layout">
+      <aside class="side-toc" aria-label="左侧章节导航">
+        <strong>章节导航</strong>
+        <a href="#overview"><span class="num">01</span><span>软件总体简介</span></a>
+        <a href="#data"><span class="num">02</span><span>数据与主体画像</span></a>
+        <a href="#mechanism"><span class="num">03</span><span>机制拆分实验</span></a>
+        <a href="#trajectory"><span class="num">04</span><span>动态轨迹分析</span></a>
+        <a href="#llm"><span class="num">05</span><span>LLM接口与信号</span></a>
+        <a href="#output"><span class="num">06</span><span>输出文件与图表</span></a>
+      </aside>
+
+      <main class="content-main">
+    <section class="section" id="overview">
+      <div class="section-head">
+        <h2>软件总体简介</h2>
+        <span class="tag">Overview</span>
+      </div>
+      <p>本软件面向人机协同判断形成过程的建模、仿真与分析，围绕“大语言模型如何通过注意路径与评价路径渐进塑造 human judgment formation”这一问题展开。系统将结构化样本数据、LLM反馈信号和动态决策场模型连接起来，使用户能够观察最终结果，也能追踪每一轮判断形成过程。</p>
+      <div class="cards">
+        <div class="card"><b>研究问题</b><span>LLM 是改变人“看什么”，还是改变人“如何评价方案”，以及这两种路径如何共同作用。</span></div>
+        <div class="card"><b>系统能力</b><span>支持单次实验、8组正式机制实验、敏感性分析、论文图表生成、CSV表格汇总和本地输出浏览。</span></div>
+        <div class="card"><b>使用方式</b><span>既保留命令行运行方式，也提供本地网页控制台，降低参数输入和文件查找成本。</span></div>
+      </div>
+      <div class="action-row">
+        <a class="btn" href="/index">进入控制台</a>
+        <a class="btn light" href="/">返回开始页</a>
+      </div>
+    </section>
+
+    <section class="section" id="data">
+      <div class="section-head">
+        <h2>数据与主体画像</h2>
+        <span class="tag">Data & Profile</span>
+      </div>
+      <p>系统不会直接把 CSV 的原始行当作决策状态，而是先把每个 subject 映射为健康、社会、成就、情绪和资源五类属性画像。这样可以把生活方式数据转化为可解释的决策属性，使注意权重、评价状态、偏好状态和不确定性状态具有统一含义。</p>
+      <div class="cards">
+        <div class="card"><b>为什么这样做</b><span>原始问卷变量较碎片化，主体画像可以形成稳定的中间表示，便于进入 DFT 动态模型。</span></div>
+        <div class="card"><b>带来的好处</b><span>不同 subject 的状态变量格式一致，后续可比较弱先验与强先验，也可比较低冲突与高冲突情境。</span></div>
+        <div class="card"><b>相关功能</b><span>CSV读取、预处理、属性映射、fixed prior label 合并、样本数量与起始 subject 控制。</span></div>
+      </div>
+      <div class="action-row">
+        <a class="btn alt" href="/index?tab=single">进入单次实验</a>
+      </div>
+    </section>
+
+    <section class="section" id="mechanism">
+      <div class="section-head">
+        <h2>机制拆分实验</h2>
+        <span class="tag">Mechanism Isolation</span>
+      </div>
+      <p>系统通过四种实验模式拆分 LLM 对判断形成的影响。HO 作为无 AI 干预基线；AO 只接入注意路径；EO 只接入评价路径；FA 同时接入注意与评价路径。这样可以把“看什么”的影响和“如何评价”的影响区分开，而不是只比较一个总体 AI 条件。</p>
+      <div class="matrix">
+        <div class="mode ho"><b>HO</b><span>human_only，无 AI 干预，用于基准比较。</span></div>
+        <div class="mode ao"><b>AO</b><span>attention_only，仅接入属性强调和注意权重路径。</span></div>
+        <div class="mode eo"><b>EO</b><span>evaluation_only，仅接入评价参照和方案评价路径。</span></div>
+        <div class="mode fa"><b>FA</b><span>full_ai，同时接入注意与评价，观察双路径耦合。</span></div>
+      </div>
+      <div class="action-row">
+        <a class="btn alt" href="/index?tab=batch">运行8组正式实验</a>
+      </div>
+    </section>
+
+    <section class="section" id="trajectory">
+      <div class="section-head">
+        <h2>动态轨迹分析</h2>
+        <span class="tag">Dynamic Trajectory</span>
+      </div>
+      <p>最终选择只能说明“选了什么”，动态轨迹则说明“这个选择如何形成”。系统记录每轮的偏好状态、偏好差距、注意权重、评价状态、置信度和不确定性等变量，用于分析判断收敛、阈值跨越和路径差异。</p>
+      <div class="cards">
+        <div class="card"><b>Preference Trajectory</b><span>观察 Option A/B/C 的偏好状态如何随轮次变化。</span></div>
+        <div class="card"><b>Margin Over Time</b><span>观察 top1 与 top2 的偏好差距如何扩大或波动。</span></div>
+        <div class="card"><b>Threshold Crossing</b><span>观察不同机制条件何时达到决策阈值，以及是否更稳定。</span></div>
+      </div>
+      <div class="action-row">
+        <a class="btn alt" href="/index?tab=vis">生成轨迹与可视化</a>
+      </div>
+    </section>
+
+    <section class="section" id="llm">
+      <div class="section-head">
+        <h2>LLM接口与信号配置</h2>
+        <span class="tag">LLM Signal</span>
+      </div>
+      <p>系统并不是把 LLM 文本直接当作最终答案，而是将其解析为结构化信号：attribute emphasis、evaluation reference 和 confidence。这些信号再进入 DFT 动态更新过程，用于模拟 LLM 如何影响注意、评价和判断收敛。</p>
+      <div class="cards">
+        <div class="card"><b>环境变量</b><span>在 <code>.env</code> 中配置 API Key、模型名称、温度、最大并发等参数。</span></div>
+        <div class="card"><b>网页配置</b><span>前端提供环境配置页面，可查看当前参数并保存修改，同时生成本地备份。</span></div>
+        <div class="card"><b>可复现性</b><span>LLM输出被保存到日志中，便于复核 attribute emphasis、evaluation reference 与 confidence 数值。</span></div>
+      </div>
+      <div class="action-row">
+        <a class="btn alt" href="/index?tab=env">进入环境配置</a>
+      </div>
+    </section>
+
+    <section class="section" id="output">
+      <div class="section-head">
+        <h2>输出文件与图表说明</h2>
+        <span class="tag">Outputs</span>
+      </div>
+      <p>系统输出不只用于查看结果，也用于复现分析。PNG/PDF 用于论文和汇报，CSV 用于复核与二次统计，tables 用于统计表格，report 用于记录数据质量、缺失字段、图表解释和运行摘要。前端输出浏览默认展示图片，并列出 CSV、PDF、MD、TXT、JSON 等文件清单。</p>
+      <div class="cards">
+        <div class="card"><b>figures/</b><span>保存主图、附录图、轨迹图、置信度图、机制诊断图和属性层面图。</span></div>
+        <div class="card"><b>csv/ 与 tables/</b><span>保存 subject-level 数据、summary、每张图对应数据和统计检验表。</span></div>
+        <div class="card"><b>report/</b><span>保存 data quality check、figure plan、interpretations、missing fields 和 run summary。</span></div>
+      </div>
+      <div class="action-row">
+        <a class="btn alt" href="/index?tab=gallery">浏览输出结果</a>
+      </div>
+    </section>
+      </main>
+    </div>
+  </div>
+</body>
+</html>
