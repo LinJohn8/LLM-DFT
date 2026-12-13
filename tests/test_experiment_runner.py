@@ -204,6 +204,13 @@ class ExperimentRunnerTest(unittest.TestCase):
             self.assertEqual(len(files), 2)
             records = [json.loads(path.read_text(encoding="utf-8")) for path in files]
             self.assertEqual(records[0]["trajectory"][0]["base_noise"], records[1]["trajectory"][0]["base_noise"])
+
+    def test_multimodel_validation_does_not_skip_invalid_sampling(self):
+        config = json.loads(Path("configs/experiments/e6_cross_llm.example.json").read_text(encoding="utf-8"))
+        config["sampling"]["batches"] = 0
+        from dft_ai_sim.experiment_config import validate_config
+        with self.assertRaises(ValueError):
+            validate_config(config)
             report = analyze(directory / "out")
             self.assertEqual(report["success"], 2)
             summary = pd.read_csv(directory / "out" / "analysis" / "cross_model_summary.csv")

@@ -156,7 +156,10 @@ def validate_config(config):
                 raise ValueError("Invalid multi-model configuration")
             if model.get("enabled", True):
                 validate_config({**config, "provider": {k: v for k, v in model.items() if k != "enabled"}})
-        return config
+        enabled_models = [model for model in models.values() if model.get("enabled", True)]
+        provider = {key: value for key, value in
+                    (enabled_models[0] if enabled_models else next(iter(models.values()))).items()
+                    if key != "enabled"}
     if provider.get("provider_type") not in {"rule", "mock", "replay", *LIVE_TYPES}:
         raise ValueError("Invalid or missing provider_type")
     allowed_provider_fields = {"provider_type", "path", "signal_source_id", "signal_trace_id",
