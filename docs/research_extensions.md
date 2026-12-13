@@ -30,6 +30,14 @@ a cohort mean calibration. Reachability ranges are sampled estimates, not
 proof of the global range. The caller must handle an unmatched result and
 retain the resulting parameters for a trajectory.
 
+Set `parameters.target_strength` to compare several nonzero targets in E1.
+The optional `cumulative_valence_l2` calibration mode uses `budget_rounds`
+fixed mock or replay inputs. Within each pathway, it sums the deterministic
+valence differences between pathway-on and pathway-off updates from the
+same state at each round. It fits one constant parameter per pathway. If
+the DFT decision occurs during the comparison window, subsequent steps
+carry a counterfactual-extension flag.
+
 Replay requires a JSONL record for each exact subject, scenario, round, source
 and trace key. It does not react to the current state. Signal validation rejects
 invalid dimensions, nonfinite values and out-of-range values. The guarded
@@ -78,10 +86,16 @@ evaluation trajectories on the same executed time points. E5 accepts explicit
 parameter lists and generated or user-supplied scenario matrices. E6 accepts a
 mapping of model specifications and writes independent model directories.
 Base noise is keyed by sample, scenario, batch, replicate and round for E1-E6.
+Parameter grids accept explicit lists or inclusive `min`, `max` and `step`
+specifications. Set `analysis.comparison_round` for a fixed-round comparison
+and `analysis.include_extensions` to include recorded counterfactual steps
+in that comparison. The decision-time summary always uses actual stops.
 
-Paired comparisons require a matching per-trajectory signal hash. State-adaptive
-rule-based and live signals naturally produce different trace hashes and are
-reported as unpaired. The E6 cross-model comparison pairs shared subjects,
+Paired comparisons require matching signal trace identities. Mock and replay
+identities describe the input protocol, which permits comparisons between
+conditions that stop at different rounds. The realized trace also has its own
+hash. State-adaptive signals use the realized trace as their identity. The
+E6 cross-model comparison pairs shared subjects,
 tasks, batches, replicates, conditions and parameter settings while recording
 both models' distinct signal trace IDs.
 

@@ -224,6 +224,39 @@ class ExperimentRunnerTest(unittest.TestCase):
                 encoding="utf-8"))
             self.assertTrue(effects)
 
+    def test_cumulative_calibration_and_extended_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            data = directory / "fixture.csv"
+            pd.DataFrame({"subject_id": ["fixture"]}).to_csv(data, index=False)
+            output = directory / "out"
+            config = {
+                "experiment": {"id": "e1", "conditions": ["attention_only", "evaluation_only"]},
+                "data": {"path": str(data)},
+                "simulation": {"max_rounds": 3, "decision_threshold": 0, "noise_scale": 0},
+                "provider": {"provider_type": "mock", "attention": [.7, .05, .05, .1, .1],
+                             "evaluation": [[.9] * 5, [.2] * 5, [.3] * 5], "confidence": .9},
+                "calibration": {"enabled": True, "mode": "cumulative_valence_l2", "budget_rounds": 2},
+                "parameters": {"target_strength": [.005, .01]},
+                "analysis": {"comparison_round": 2, "include_extensions": True, "bootstrap_samples": 8},
+                "output": str(output),
+            }
+            self.assertEqual(make_plan(config)["estimated_trajectories"], 4)
+            result = run_experiment(config, execute=True)
+            self.assertEqual(result["completed"], 4, result)
+            for path in (output / "trajectories").glob("*.json"):
+                artifact = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(artifact["result"]["observed_rounds"], 1)
+                self.assertTrue(artifact["trajectory"][1]["counterfactual_extension"])
+                diagnostic = artifact["calibration"]
+                pathway_index = int(artifact["job"]["condition"] == "evaluation_only")
+                self.assertAlmostEqual(artifact["trajectory"][1]["intervention_strength"]["cumulative_l2"][
+                    pathway_index], diagnostic["target"], delta=1e-5)
+            analyze(output)
+            fixed = pd.read_csv(output / "analysis" / "fixed_round.csv")
+            self.assertEqual(len(fixed), 4)
+            self.assertTrue(fixed["used_extension"].all())
+
     def test_e0_legacy_preprocessing_and_noise(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)

@@ -63,8 +63,11 @@ def analyze(output):
             raise FileNotFoundError("No experiment manifest found")
         manifest = json.loads(child_manifests[0].read_text(encoding="utf-8"))
     horizon = manifest["plan"]["max_rounds_per_trajectory"]
+    settings = manifest["configuration"].get("analysis", {})
+    bootstrap_samples = settings.get("bootstrap_samples", 1000)
+    comparison_round = settings.get("comparison_round")
     for keys, group in valid.groupby(["scenario_id", "condition", "parameters"], sort=True):
-        summary = threshold_summary(group, horizon)
+        summary = threshold_summary(group, horizon, bootstrap_samples=bootstrap_samples)
         summaries.append(dict(zip(("scenario_id", "condition", "parameters"), keys), **summary))
     atomic_json(target / "threshold_summary.json", summaries)
     if manifest["plan"]["experiment"] == "e0":
@@ -92,11 +95,60 @@ def analyze(output):
                 report["comparisons"].append({"subject_id": str(row["subject_id"]),
                                               "scenario_id": row["scenario_id"], "metrics": differences})
         atomic_json(target / "history_difference_report.json", report)
-    trajectories = []
-    for path in sorted((output / "trajectories").glob("*.json")):
-        artifact = json.loads(path.read_text(encoding="utf-8"))
-        if artifact.get("status") == "success" and artifact.get("trajectory"):
-            trajectories.append(artifact)
+    artifacts = [json.loads(Path(path).read_text(encoding="utf-8")) for path in results["artifact"]]
+    trajectories = [artifact for artifact in artifacts
+                    if artifact["status"] == "success" and artifact.get("trajectory")]
+    calibrations = [{"status": artifact["status"], **artifact["job"], **artifact["calibration"]}
+                    for artifact in artifacts if artifact.get("calibration")]
+    if calibrations:
+        calibration_table = pd.DataFrame(calibrations)
+        calibration_table.to_csv(target / "calibration_diagnostics.csv", index=False)
+        rates = calibration_table.groupby(["scenario_id", "condition", "mode", "target"])["matched"].agg(
+            matched="sum", attempted="size", match_rate="mean").reset_index()
+        rates.to_csv(target / "calibration_match_rates.csv", index=False)
+    fixed_rows, unavailable_windows, mechanical_rows = [], [], []
+    for artifact in artifacts:
+        if artifact["status"] != "success":
+            continue
+        job = artifact["job"]
+        for entry in artifact.get("mechanical") or []:
+            for baseline in ("b0", "b1", "b2", "b3"):
+                mechanical_rows.append({
+                    **job, "baseline": baseline, "round_t": entry["round_t"],
+                    "counterfactual_extension": entry["counterfactual_extension"],
+                    "is_decision_round": entry["round_t"] == artifact["result"]["observed_rounds"],
+                    **entry[f"metrics_{baseline}"], "b1_analytic_error_l2": entry["b1_analytic_error_l2"],
+                    "b2_matches_b3": entry["b2_matches_b3"],
+                })
+        if comparison_round is None:
+            continue
+        steps = {step["round_t"]: step for step in artifact.get("trajectory", [])
+                 if settings.get("include_extensions", False) or not step.get("counterfactual_extension")}
+        if any(index not in steps for index in range(1, comparison_round + 1)):
+            unavailable_windows.append({**job, "comparison_round": comparison_round,
+                                        "observed_rounds": artifact["result"]["observed_rounds"]})
+            continue
+        window = [steps[index] for index in range(1, comparison_round + 1)]
+        preferences = np.sort(np.asarray([step["P_t_h"] for step in window]), axis=1)
+        margins = preferences[:, -1] - preferences[:, -2]
+        fixed_rows.append({**job, "comparison_round": comparison_round,
+                           "used_extension": bool(window[-1].get("counterfactual_extension")),
+                           "fixed_preference_margin": float(margins[-1]),
+                           "fixed_margin_auc": float(np.trapezoid(margins)),
+                           "fixed_first_option_valence": float(window[-1]["V_t_h"][0])})
+    if mechanical_rows:
+        pd.DataFrame(mechanical_rows).to_csv(target / "mechanical_comparisons.csv", index=False)
+    if comparison_round is not None:
+        atomic_json(target / "unavailable_windows.json", unavailable_windows)
+        if fixed_rows:
+            fixed = pd.DataFrame(fixed_rows)
+            fixed.to_csv(target / "fixed_round.csv", index=False)
+            fixed["parameters"] = fixed["parameters"].map(lambda value: json.dumps(value, sort_keys=True))
+            identity_fields = ["subject_id", "scenario_id", "sampling_batch", "replicate_id",
+                               "signal_trace_id", "condition", "parameters", "model_label"]
+            valid = valid.merge(fixed[identity_fields + ["fixed_preference_margin", "fixed_margin_auc",
+                                                          "fixed_first_option_valence"]],
+                                on=identity_fields, how="left", validate="one_to_one")
     paired_trajectory_metrics = []
     pair_keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id",
                  "signal_trace_id", "parameters"]
@@ -182,7 +234,8 @@ def analyze(output):
     required = ["human_only", "attention_only", "evaluation_only", "strict_dual_path"]
     keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "signal_trace_id", "parameters"]
     for metric in ("threshold_reached", "observed_rounds", "valence_first_option_at_round_1",
-                   "early_stage_divergence_l2", "margin_auc_common_window"):
+                   "early_stage_divergence_l2", "margin_auc_common_window", "fixed_preference_margin",
+                   "fixed_margin_auc", "fixed_first_option_valence"):
         if metric not in valid or valid[metric].isna().all():
             continue
         subset = valid[valid["condition"].isin(required)]
@@ -204,7 +257,7 @@ def analyze(output):
         interaction_summary = []
         for keys, group in interaction_frame.groupby(["scenario_id", "parameters", "metric"], sort=True):
             effect = group.rename(columns={"interaction": "difference"})
-            summary = paired_summary(effect, cluster="subject_id", bootstrap_samples=1000)
+            summary = paired_summary(effect, cluster="subject_id", bootstrap_samples=bootstrap_samples)
             test = paired_sign_flip_test(effect, cluster="subject_id", permutations=1000)
             interaction_summary.append({"scenario_id": keys[0], "parameters": keys[1], "metric": keys[2],
                                         **summary, "p_value": test["p_value"]})
@@ -271,7 +324,8 @@ def analyze(output):
                 row["p_value_holm"] = value
         atomic_json(target / "confidence_scan.json", confidence_rows)
     atomic_json(target / "incomplete_pairs.json", incomplete_pairs)
-    margin = manifest.get("configuration", {}).get("analysis", {}).get("equivalence_margin")
+    pair_keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "signal_trace_id"]
+    margin = settings.get("equivalence_margin")
     if margin is not None and "parameter_combinations" in manifest.get("plan", {}):
         robustness = []
         for keys, group in valid.groupby(["scenario_id", "parameters"], sort=True):
@@ -281,6 +335,8 @@ def analyze(output):
                 try:
                     pairs = paired_differences(attention, evaluation, metric, keys=pair_keys)
                 except ValueError:
+                    continue
+                if pairs.empty:
                     continue
                 differences = pairs["difference"].to_numpy(dtype=float)
                 effect = paired_summary(pairs, cluster="subject_id", bootstrap_samples=1000)

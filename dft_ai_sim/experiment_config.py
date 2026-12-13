@@ -6,6 +6,7 @@ from itertools import product
 import json
 import math
 from pathlib import Path
+from decimal import Decimal
 
 from .config import SCENARIO_LIBRARY, SimulationConfig
 
@@ -40,15 +41,41 @@ BOUNDS = {
     "uncertainty_history_weight": (0, 10), "uncertainty_disagreement_weight": (0, 10),
     "uncertainty_ambiguity_weight": (0, 10),
 }
-PARAMETER_BOUNDS = {**BOUNDS, "confidence_override": (0, 1)}
+PARAMETER_BOUNDS = {**BOUNDS, "confidence_override": (0, 1), "signal_noise_scale": (0, 10),
+                    "target_strength": (0, 100)}
 LIVE_TYPES = {"openai_compatible", "deepseek", "minimax_openai", "minimax_anthropic"}
 
 
 def load_config(path):
+    def unique_keys(pairs):
+        values = {}
+        for key, value in pairs:
+            if key in values:
+                raise ValueError(f"Duplicate configuration key: {key}")
+            values[key] = value
+        return values
+
     with Path(path).open(encoding="utf-8") as handle:
-        config = json.load(handle)
+        config = json.load(handle, object_pairs_hook=unique_keys)
     validate_config(config)
     return config
+
+
+def parameter_values(name, spec):
+    if isinstance(spec, dict):
+        if set(spec) != {"min", "max", "step"} or any(
+            type(value) not in (int, float) or not math.isfinite(value) for value in spec.values()
+        ):
+            raise ValueError(f"Invalid parameter grid for {name}")
+        start, stop, step = (Decimal(str(spec[key])) for key in ("min", "max", "step"))
+        lo, hi = PARAMETER_BOUNDS[name]
+        if not lo <= start <= stop <= hi or step <= 0:
+            raise ValueError(f"Invalid grid bounds for {name}")
+        count = (stop - start) // step + 1
+        if count > 10000:
+            raise ValueError(f"Grid for {name} exceeds 10000 values")
+        return [float(start + index * step) for index in range(int(count))]
+    return spec
 
 
 def validate_config(config):
@@ -92,7 +119,9 @@ def validate_config(config):
     parameters = config.get("parameters", {})
     if not isinstance(parameters, dict) or set(parameters) - set(PARAMETER_BOUNDS):
         raise ValueError("Unknown parameter scan field")
-    for name, values in {**{k: [v] for k, v in simulation.items() if k in BOUNDS}, **parameters}.items():
+    entries = [(name, [value]) for name, value in simulation.items() if name in BOUNDS]
+    entries += [(name, parameter_values(name, spec)) for name, spec in parameters.items()]
+    for name, values in entries:
         lo, hi = PARAMETER_BOUNDS[name]
         if name == "confidence_override" and provider.get("provider_type") not in {"mock", "replay"}:
             raise ValueError("confidence_override scans require mock or replay signals")
@@ -236,23 +265,39 @@ def validate_config(config):
     if not isinstance(calibration, dict) or set(calibration) - {
         "enabled", "mode", "scope", "target", "fixed_attention", "fixed_evaluation",
         "lambda_bounds", "beta_bounds", "absolute_tolerance", "relative_tolerance",
-        "grid_size", "unmatched_policy"
+        "grid_size", "unmatched_policy", "budget_rounds"
     }:
         raise ValueError("Unknown calibration configuration field")
     if type(calibration.get("enabled", False)) is not bool:
         raise ValueError("calibration.enabled must be boolean")
+    if "target_strength" in parameters and (
+        not calibration.get("enabled") or "target" in calibration
+        or any(value <= 0 for value in parameter_values("target_strength", parameters["target_strength"]))
+    ):
+        raise ValueError("target_strength scans require enabled calibration without a fixed target")
+    if "signal_noise_scale" in parameters and not simulation.get("signal_noise_enabled", False):
+        raise ValueError("signal_noise_scale scans require signal_noise_enabled")
     if calibration.get("enabled", False):
         if provider["provider_type"] not in {"mock", "replay"}:
             raise ValueError("Calibration requires fixed mock or replay signals")
         if calibration.get("scope", "per_subject") not in {"per_subject", "cohort"}:
             raise ValueError("Invalid calibration scope")
         targets = [calibration.get(k) for k in ("target", "fixed_attention", "fixed_evaluation")]
-        if sum(value is not None for value in targets) != 1:
+        if sum(value is not None for value in targets) + ("target_strength" in parameters) != 1:
             raise ValueError("Choose exactly one calibration target or fixed parameter")
         if calibration.get("target") is not None and calibration["target"] <= 0:
             raise ValueError("Calibration target must be positive")
-        if calibration.get("mode", "initial_valence_l2") != "initial_valence_l2":
+        mode = calibration.get("mode", "initial_valence_l2")
+        if mode not in {"initial_valence_l2", "cumulative_valence_l2"}:
             raise ValueError("Unsupported calibration mode")
+        if mode == "cumulative_valence_l2":
+            rounds = calibration.get("budget_rounds")
+            if type(rounds) is not int or not 1 <= rounds <= simulation.get("max_rounds", 25):
+                raise ValueError("budget_rounds must be within the planned trajectory")
+            if any(name not in {"human_only", "attention_only", "evaluation_only"} for name in conditions):
+                raise ValueError("Cumulative matching is defined between single-path interventions")
+        elif "budget_rounds" in calibration:
+            raise ValueError("budget_rounds requires cumulative_valence_l2")
         if calibration.get("unmatched_policy", "mark_invalid") != "mark_invalid":
             raise ValueError("Unsupported unmatched calibration policy")
         for name in ("lambda_bounds", "beta_bounds"):
@@ -275,7 +320,9 @@ def validate_config(config):
     if not isinstance(config.get("output", "outputs/research"), str):
         raise ValueError("output must be a path string")
     analysis = config.get("analysis", {})
-    if not isinstance(analysis, dict) or set(analysis) - {"equivalence_margin", "bootstrap_samples"}:
+    if not isinstance(analysis, dict) or set(analysis) - {
+        "equivalence_margin", "bootstrap_samples", "comparison_round", "include_extensions"
+    }:
         raise ValueError("Invalid analysis configuration fields")
     if "equivalence_margin" in analysis and (
         not isinstance(analysis["equivalence_margin"], (int, float))
@@ -284,6 +331,13 @@ def validate_config(config):
         raise ValueError("analysis.equivalence_margin must be nonnegative")
     if type(analysis.get("bootstrap_samples", 1000)) is not int or analysis.get("bootstrap_samples", 1000) < 1:
         raise ValueError("analysis.bootstrap_samples must be positive")
+    if "comparison_round" in analysis and (
+        type(analysis["comparison_round"]) is not int
+        or not 1 <= analysis["comparison_round"] <= simulation.get("max_rounds", 25)
+    ):
+        raise ValueError("analysis.comparison_round must be within the planned trajectory")
+    if type(analysis.get("include_extensions", False)) is not bool:
+        raise ValueError("analysis.include_extensions must be boolean")
     return config
 
 
@@ -312,7 +366,8 @@ def make_plan(config):
             first[key] = sum(item[key] for item in plans.values())
         return first
     names = sorted(config.get("parameters", {}))
-    combinations = [dict(zip(names, values)) for values in product(*(config["parameters"][name] for name in names))]
+    combinations = [dict(zip(names, values)) for values in
+                    product(*(parameter_values(name, config["parameters"][name]) for name in names))]
     if not combinations:
         combinations = [{}]
     data_path = Path(config["data"]["path"])

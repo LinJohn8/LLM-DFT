@@ -43,11 +43,28 @@ def initial_perturbations(case: InterventionInput, params):
     )
 
 
+def cumulative_strength(case, params, signals, mechanism):
+    """Sum same-state pathway removal effects over a fixed signal window."""
+    flags = (mechanism == "attention", mechanism == "evaluation", False)
+    w, m = case.weights, case.evaluation
+    strength = 0.0
+    for signal in signals:
+        args = (w, case.weights, m, signal["A_t_ai"], signal["M_t_ai"], signal["Q_t_ai"], params)
+        w_next, m_next, _ = update_cognitive_state(*args, mechanisms=flags)
+        w_base, m_base, _ = update_cognitive_state(*args, mechanisms=(False, False, False))
+        strength += float(np.linalg.norm(case.comparison @ (m_next @ w_next - m_base @ w_base)))
+        w, m = w_next, m_next
+    return strength
+
+
 def calibrate(cases, params, *, target=None, fixed_attention=None, fixed_evaluation=None,
               lambda_bounds=(0.0, 1.0), beta_bounds=(0.0, 1.0),
-              absolute_tolerance=1e-6, relative_tolerance=0.01, grid_size=33):
+              absolute_tolerance=1e-6, relative_tolerance=0.01, grid_size=33, sequences=None):
     """Match mean subject L2 strength using bounded grid and local interval refinement."""
     cases = tuple(cases)
+    if sequences is not None and (len(sequences) != len(cases) or not sequences
+            or not len(sequences[0]) or any(len(trace) != len(sequences[0]) for trace in sequences)):
+        raise ValueError("Cumulative calibration requires equal, nonempty fixed signal windows")
     if not cases or sum(x is not None for x in (target, fixed_attention, fixed_evaluation)) != 1:
         raise ValueError("Specify one target or fixed pathway parameter and at least one case")
     if type(grid_size) is not int or grid_size < 3 or any(
@@ -78,6 +95,10 @@ def calibrate(cases, params, *, target=None, fixed_attention=None, fixed_evaluat
         name = ("lambda_h", "beta_0")[path]
         flags = ((True, False, False), (False, True, False))[path]
         tuned = replace(params, **{name: float(value)})
+        if sequences is not None:
+            pathway = ("attention", "evaluation")[path]
+            return float(np.mean([cumulative_strength(case, tuned, trace, pathway)
+                                  for case, trace in zip(cases, sequences, strict=True)]))
         distances = []
         for case in cases:
             arguments = (case.weights, case.weights, case.evaluation, case.attention, case.reference, case.confidence, tuned)
@@ -130,6 +151,8 @@ def calibrate(cases, params, *, target=None, fixed_attention=None, fixed_evaluat
     else:
         reason = None
     return {"lambda_h": parameters[0], "beta_0": parameters[1], "target": target,
+            "mode": "initial_valence_l2" if sequences is None else "cumulative_valence_l2",
+            "comparison_rounds": 1 if sequences is None else len(sequences[0]),
             "achieved": achieved, "absolute_errors": errors,
             "relative_errors": [error / target for error in errors] if target > 0 else None,
             "estimated_ranges": ranges, "estimated_common_range": common if common[0] <= common[1] else None,

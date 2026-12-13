@@ -54,11 +54,9 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
     successes = results[results["status"] == "success"]
     if successes.empty:
         raise ValueError("No successful trajectories available for plotting")
-    artifacts = [json.loads(Path(path).read_text(encoding="utf-8"))
-                 for path in successes["artifact"]]
-    records = [artifact for artifact in artifacts if artifact.get("trajectory")]
-    if not records:
-        raise ValueError("Trajectory logging was disabled or no trajectories were recorded")
+    artifacts = [json.loads(Path(path).read_text(encoding="utf-8")) for path in results["artifact"]]
+    records = [artifact for artifact in artifacts
+               if artifact["status"] == "success" and artifact.get("trajectory")]
     plot_dir = root / "plots"
     plot_dir.mkdir(parents=True, exist_ok=True)
     generated, unavailable = [], []
@@ -91,7 +89,7 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
                 job = artifact["job"]
                 rows.append({"round": step["round_t"], "condition": job["condition"],
                              "subject_id": job["subject_id"], "value": float(np.linalg.norm(arr))})
-        return pd.DataFrame(rows)
+        return pd.DataFrame(rows, columns=["round", "condition", "subject_id", "value"])
 
     def line_builder(ylabel):
         def build(ax, frame):
@@ -154,27 +152,29 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
 
     calibration = []
     mechanical = []
-    interaction = pd.read_csv(root / "analysis" / "interactions.csv") if (root / "analysis" / "interactions.csv").exists() else pd.DataFrame()
     parameter_rows = []
     failures = results[results["status"] != "success"].groupby(["condition", "status"]).size()
     failure_frame = failures.rename("count").reset_index() if len(failures) else pd.DataFrame()
     conflict_rows = []
     model_rows = []
     signal_quality = []
-    for artifact in artifacts:
+    for row, artifact in zip(results.to_dict("records"), artifacts, strict=True):
         job = artifact["job"]
-        if artifact.get("calibration"):
-            calibration.append({"condition": job["condition"], "target": artifact["calibration"]["target"],
-                                "attention": artifact["calibration"]["achieved"][0],
-                                "evaluation": artifact["calibration"]["achieved"][1]})
+        diagnostic = artifact.get("calibration")
+        if diagnostic and "initial_before_mean_l2" in diagnostic:
+            for phase in ("before", "after"):
+                pair = diagnostic[f"initial_{phase}_mean_l2"]
+                calibration.append({"condition": job["condition"], "target": diagnostic["target"],
+                                    "phase": phase, "attention": pair[0], "evaluation": pair[1]})
         for item in artifact.get("mechanical") or []:
             for key in ("b0", "b1", "b2", "b3"):
-                mechanical.append({"round": item["round_t"], "baseline": key,
-                                   "value": float(np.linalg.norm(item[key]))})
+                if f"metrics_{key}" in item:
+                    mechanical.append({"round": item["round_t"], "baseline": key,
+                                       "value": item[f"metrics_{key}"]["frobenius_distance"]})
         params = job.get("parameters", {})
         if "lambda_h" in params and "beta_0" in params:
             parameter_rows.append({**params, "condition": job["condition"],
-                                   "value": artifact.get("result", {}).get("preference_margin")})
+                                   "scenario_id": job["scenario_id"], "value": row.get("preference_margin")})
         model_rows.append({"model": job.get("model_label") or job.get("model_id", job.get("signal_trace_id")),
                            "status": artifact["status"], "condition": job["condition"]})
         for signal in artifact.get("signals", []):
@@ -187,14 +187,19 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
                 "request_count": len(requests), "latency_seconds": sum(
                     request.get("latency_seconds", 0) for request in requests),
                 "fallback_used": bool(signal.get("fallback_used", False))})
-    save("calibration", pd.DataFrame(calibration), lambda ax, f: ax.scatter(
-        f["attention"], f["evaluation"], c=[COLORS.get(c, COLORS["additional"]) for c in f["condition"]]))
+    def calibration_plot(ax, frame):
+        for phase, group in frame.groupby("phase"):
+            ax.scatter(group["attention"], group["evaluation"], label=phase)
+        ax.set_xlabel("Attention perturbation L2")
+        ax.set_ylabel("Evaluation perturbation L2")
+        ax.legend()
+    save("calibration", pd.DataFrame(calibration), calibration_plot)
     def mechanical_plot(ax, frame):
         for label, group in frame.groupby("baseline", sort=True):
             means = group.groupby("round")["value"].mean()
             ax.plot(means.index, means.values, label=label)
         ax.set_xlabel("Round")
-        ax.set_ylabel("Evaluation matrix norm")
+        ax.set_ylabel("Frobenius distance from round-specific AI evaluation")
         ax.legend()
     save("mechanical_baselines", pd.DataFrame(mechanical), mechanical_plot)
     interaction_summary_path = root / "analysis" / "interaction_summary.json"
@@ -214,7 +219,11 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
             ax.set_xlabel("beta")
             ax.set_ylabel("lambda")
             ax.figure.colorbar(image, ax=ax)
-        save("lambda_beta_phase", parameter_data, parameter_heatmap)
+        from .research_data import digest
+        for key, group in parameter_data.groupby(["scenario_id", "condition"], sort=True):
+            save("lambda_beta_phase_" + digest(key)[:12], group, parameter_heatmap)
+        if parameter_data.empty:
+            unavailable.append("lambda_beta_phase")
     else:
         unavailable.append("lambda_beta_phase")
     save("paired_effects", _read_json_rows(root / "analysis" / "paired_comparisons.json")

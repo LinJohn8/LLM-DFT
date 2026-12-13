@@ -13,9 +13,9 @@ import numpy as np
 import pandas as pd
 
 from .config import SCENARIO_LIBRARY, SimulationConfig
-from .dynamics import build_comparison_matrix
+from .dynamics import build_comparison_matrix, resolve_mechanisms
 from .experiment_config import LIVE_TYPES, condition_settings, make_plan
-from .interventions import InterventionInput, calibrate
+from .interventions import InterventionInput, calibrate, initial_perturbations
 from .mapping import (build_initial_attention, build_initial_evaluation, build_initial_preference,
                       build_initial_uncertainty, map_row_to_attribute_profile)
 from .mechanical_baseline import evaluation_metrics, fixed_reference_solution, replay_evaluation
@@ -53,16 +53,39 @@ def atomic_json(path, value):
         temporary.unlink(missing_ok=True)
 
 
-def _initial_case(row, scenario, config, provider):
+def _calibration_inputs(row, scenario, config, provider, rounds):
     profile = map_row_to_attribute_profile(row, config=config)
     w0 = build_initial_attention(profile)
     m0 = build_initial_evaluation(profile, scenario)
     state = {"subject_id": str(row["subject_id"]), "attribute_profile": profile, "W0_h": w0, "W_t_h": w0,
              "M_t_h": m0, "P_t_h": build_initial_preference(profile, scenario),
              "U_t_h": build_initial_uncertainty(profile, scenario), "ai_history": []}
-    signal = provider.generate_ai_signals(state, 1)
-    return InterventionInput(w0, m0, signal["A_t_ai"], signal["M_t_ai"], signal["Q_t_ai"],
-                             build_comparison_matrix(m0.shape[0]))
+    signals = [provider.generate_ai_signals(state, index) for index in range(1, rounds + 1)]
+    first = signals[0]
+    return (InterventionInput(w0, m0, first["A_t_ai"], first["M_t_ai"], first["Q_t_ai"],
+                              build_comparison_matrix(m0.shape[0])), signals)
+
+
+def _calibrate_rows(rows, scenario, params, provider, settings):
+    window = settings.get("budget_rounds", 1)
+    cases, traces = zip(*[_calibration_inputs(row, scenario, params, provider, window) for row in rows])
+    options = {name: settings[name] for name in (
+        "target", "fixed_attention", "fixed_evaluation", "lambda_bounds", "beta_bounds",
+        "absolute_tolerance", "relative_tolerance", "grid_size"
+    ) if name in settings}
+    if settings.get("mode") == "cumulative_valence_l2":
+        options["sequences"] = traces
+    result = calibrate(cases, params, **options)
+    result["initial_before_mean_l2"] = np.mean([
+        [perturbation["attention_l2"], perturbation["evaluation_l2"]]
+        for perturbation in (initial_perturbations(case, params) for case in cases)
+    ], axis=0)
+    matched_params = replace(params, lambda_h=result["lambda_h"], beta_0=result["beta_0"])
+    result["initial_after_mean_l2"] = np.mean([
+        [perturbation["attention_l2"], perturbation["evaluation_l2"]]
+        for perturbation in (initial_perturbations(case, matched_params) for case in cases)
+    ], axis=0)
+    return result
 
 
 def _provider(config, scenario_name, scenario, simulation, allow_live):
@@ -81,16 +104,21 @@ def _mechanical(trajectory, simulation):
     dynamic_weights = [step["W_for_evaluation"] for step in trajectory]
     references = [step["M_t_ai"] for step in trajectory]
     b1 = list(replay_evaluation(initial, [fixed_w] * len(trajectory), [first_reference] * len(trajectory), simulation))
-    b2 = list(replay_evaluation(initial, dynamic_weights, references, simulation))
+    b2 = list(replay_evaluation(initial, dynamic_weights, references, simulation,
+                                enabled=resolve_mechanisms(simulation)[1]))
     output = []
     for index, step in enumerate(trajectory):
+        matrices = {"b0": initial, "b1": b1[index], "b2": b2[index], "b3": step["M_t_h"]}
+        analytic = fixed_reference_solution(initial, first_reference, fixed_w, simulation.beta_0, index + 1)
         output.append({"round_t": step["round_t"], "counterfactual_extension": step.get(
                            "counterfactual_extension", False), "stop_reason": step.get("stop_reason"),
-                       "b0": initial, "b1": b1[index], "b2": b2[index],
-                       "b3": step["M_t_h"], "b1_analytic": fixed_reference_solution(
-                           initial, first_reference, fixed_w, simulation.beta_0, index + 1),
+                       **matrices, "b1_analytic": analytic,
+                       "b1_analytic_error_l2": float(np.linalg.norm(b1[index] - analytic)),
                        "b2_matches_b3": bool(np.allclose(b2[index], step["M_t_h"])),
-                       "metrics_b3": evaluation_metrics(initial, step["M_t_h"], step["M_t_ai"], fixed_w)})
+                       **{f"metrics_{name}": evaluation_metrics(
+                           initial, matrix, step["M_t_ai"], fixed_w,
+                           choice=step["option_names"].index(step["winner_option"]) if name == "b3" else None,
+                       ) for name, matrix in matrices.items()}})
     return output
 
 
@@ -211,21 +239,21 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                 for parameters in plan["parameter_combinations"]:
                     base = replace(SimulationConfig(), **{**sim_defaults, "scenario_name": scenario_name})
                     simulation_parameters = {key: value for key, value in parameters.items()
-                                             if key != "confidence_override"}
+                                             if key not in {"confidence_override", "target_strength"}}
                     base = replace(base, **simulation_parameters)
                     provider_spec = dict(config["provider"])
                     if "confidence_override" in parameters:
                         provider_spec["confidence_override"] = parameters["confidence_override"]
-                    calibration_config = config.get("calibration", {})
+                    calibration_config = dict(config.get("calibration", {}))
+                    if "target_strength" in parameters:
+                        calibration_config["target"] = parameters["target_strength"]
                     cohort_result = None
                     cohort_error = None
                     if calibration_config.get("enabled") and calibration_config.get("scope", "per_subject") == "cohort":
                         try:
                             provider = _provider({**config, "provider": provider_spec}, scenario_name, scenario, base, allow_live)
-                            cases = [_initial_case(row, scenario, base, provider) for _, row in batch.iterrows()]
-                            cohort_result = calibrate(cases, base, **{key: calibration_config[key] for key in
-                                ("target", "fixed_attention", "fixed_evaluation", "lambda_bounds", "beta_bounds",
-                                 "absolute_tolerance", "relative_tolerance", "grid_size") if key in calibration_config})
+                            cohort_result = _calibrate_rows(
+                                (row for _, row in batch.iterrows()), scenario, base, provider, calibration_config)
                         except Exception as exc:
                             cohort_error = exc
                     for _, row in batch.iterrows():
@@ -236,10 +264,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                             try:
                                 provider = _provider({**config, "provider": provider_spec}, scenario_name, scenario, base, allow_live)
                                 if calibration_config.get("enabled") and cohort_result is None:
-                                    case = _initial_case(row, scenario, base, provider)
-                                    calibration_result = calibrate([case], base, **{key: calibration_config[key] for key in
-                                        ("target", "fixed_attention", "fixed_evaluation", "lambda_bounds", "beta_bounds",
-                                         "absolute_tolerance", "relative_tolerance", "grid_size") if key in calibration_config})
+                                    calibration_result = _calibrate_rows([row], scenario, base, provider, calibration_config)
                             except Exception as exc:
                                 setup_error = exc
                         for condition in plan["conditions"]:
@@ -267,6 +292,8 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                             a, e, u, coupling, feedback_enabled, condition_noise_scale = condition_settings(condition)
                             current = replace(base, use_ai_attention=a, use_ai_evaluation=e,
                                               use_ai_uncertainty=u, coupling_mode=coupling,
+                                              experiment_mode=condition if condition in {
+                                                  "human_only", "attention_only", "evaluation_only"} else "full_ai",
                                               feedback_enabled=feedback_enabled,
                                               noise_scale=base.noise_scale if condition_noise_scale is None
                                               else condition_noise_scale)
@@ -289,14 +316,24 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                     paired_noise=None if plan["experiment"] == "e0" else noise,
                                     round_observer=lambda state, signal: None, validate_state=True,
                                     cancel_check=lambda: Path(current.stop_signal_file).exists(),
-                                    intervention_diagnostics=bool(config.get("logging", {}).get("intervention_diagnostics", False)),
-                                    extend_trajectory=bool(config.get("logging", {}).get("counterfactual_extension", False)))
-                                job["signal_trace_id"] = digest([{
+                                    intervention_diagnostics=bool(calibration_result or config.get(
+                                        "logging", {}).get("intervention_diagnostics", False)),
+                                    extend_trajectory=bool(calibration_config.get("budget_rounds") or config.get(
+                                        "logging", {}).get("counterfactual_extension", False)))
+                                realized_trace = digest([{
                                     "A_t_ai": signal["A_t_ai"],
                                     "M_t_ai": signal["M_t_ai"],
                                     "Q_t_ai": signal.get("llm_audit", {}).get(
                                         "confidence_override", {}).get("original", signal["Q_t_ai"]),
                                 } for signal in signals])
+                                source_type = provider_spec["provider_type"]
+                                if source_type in {"mock", "replay"}:
+                                    job["signal_trace_id"] = digest({
+                                        "source": {k: v for k, v in provider_spec.items() if k != "confidence_override"},
+                                        "replay_digest": inputs.get("replay"),
+                                    })
+                                else:
+                                    job["signal_trace_id"] = realized_trace
                                 for step, signal in zip(trajectory, signals, strict=True):
                                     step.update({
                                         "run_id": identity[:16], "experiment_id": plan["experiment"],
@@ -329,6 +366,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                 mechanical = _mechanical(trajectory, current) if plan["experiment"] == "e3" else None
                                 artifact = {"job": job, "configuration_hash": identity, "status": "success",
                                             "result": result, "calibration": calibration_result, "mechanical": mechanical}
+                                artifact["realized_trace_hash"] = realized_trace
                                 if config.get("logging", {}).get("save_trajectory", True):
                                     artifact["trajectory"], artifact["signals"] = trajectory, signals
                                 validate_artifact(artifact)
