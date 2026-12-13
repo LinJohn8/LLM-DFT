@@ -364,7 +364,9 @@ class BaseAIProvider(ABC):
         except (TypeError, ValueError):
             import hashlib
             sid = int.from_bytes(hashlib.sha256(str(subject_id).encode("utf-8")).digest()[:8], "big")
-        seed = int(getattr(self.config, "random_seed", 42)) + sid * 1009 + int(round_t) * 9173
+        seed = (int(getattr(self.config, "random_seed", 42)) + sid * 1009 + int(round_t) * 9173
+                + int(getattr(self.config, "sampling_batch_id", 0)) * 2971
+                + int(getattr(self.config, "replicate_id", 0)) * 7919)
         rng = np.random.default_rng(seed)
 
         sal_noise = float(getattr(self.config, "ai_volatile_salience_noise", 0.10))

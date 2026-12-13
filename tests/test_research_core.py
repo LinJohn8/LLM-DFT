@@ -160,6 +160,9 @@ class CoreTest(unittest.TestCase):
         self.assertAlmostEqual(float(a["A_t_ai"].sum()), 1)
         self.assertIn("signal_noise", a["_audit"])
         self.assertFalse(np.allclose(a["M_t_ai"], np.full((3, 5), .5)))
+        another_replicate = create_provider(spec, scenario, replace(config, replicate_id=1))
+        repeated_input = another_replicate.generate_ai_signals(state, 1)
+        self.assertFalse(np.allclose(a["M_t_ai"], repeated_input["M_t_ai"]))
 
     def test_signal_scale_is_separate_from_noise(self):
         config = replace(SimulationConfig(), ai_signal_scale=0.0, signal_noise_enabled=False)

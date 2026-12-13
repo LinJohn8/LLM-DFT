@@ -194,6 +194,17 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.set_ylabel("Evaluation perturbation L2")
         ax.legend()
     save("calibration", pd.DataFrame(calibration), calibration_plot)
+    reachable_path = root / "analysis" / "calibration_reachable_ranges.csv"
+    reachable = pd.read_csv(reachable_path) if reachable_path.exists() else pd.DataFrame()
+    def reachability_plot(ax, frame):
+        for pathway, group in frame.groupby("pathway"):
+            centers = (group["reachable_min"] + group["reachable_max"]) / 2
+            half_widths = (group["reachable_max"] - group["reachable_min"]) / 2
+            ax.errorbar(np.arange(len(group)), centers, yerr=half_widths, fmt="o", label=pathway)
+        ax.set_ylabel("Reachable L2 strength")
+        ax.set_xlabel("Calibration case")
+        ax.legend()
+    save("calibration_reachable_ranges", reachable, reachability_plot)
     def mechanical_plot(ax, frame):
         for label, group in frame.groupby("baseline", sort=True):
             means = group.groupby("round")["value"].mean()
@@ -202,6 +213,12 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.set_ylabel("Frobenius distance from round-specific AI evaluation")
         ax.legend()
     save("mechanical_baselines", pd.DataFrame(mechanical), mechanical_plot)
+    decomposition_path = root / "analysis" / "valence_decomposition.csv"
+    decomposition = pd.read_csv(decomposition_path) if decomposition_path.exists() else pd.DataFrame()
+    save("valence_decomposition", decomposition, lambda ax, f: [
+        ax.plot(group["round_t"], group["valence_l2"], label=component,
+                color=COLORS.get(component, COLORS["additional"]))
+        for component, group in f[~f["counterfactual_extension"]].groupby("component")])
     interaction_summary_path = root / "analysis" / "interaction_summary.json"
     interaction_summary = _read_json_rows(interaction_summary_path) if interaction_summary_path.exists() else pd.DataFrame()
     save("interaction_effects", interaction_summary, lambda ax, f: ax.errorbar(

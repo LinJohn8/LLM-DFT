@@ -103,6 +103,17 @@ def analyze(output):
     if calibrations:
         calibration_table = pd.DataFrame(calibrations)
         calibration_table.to_csv(target / "calibration_diagnostics.csv", index=False)
+        reachable = []
+        for row in calibrations:
+            for index, pathway in enumerate(("attention", "evaluation")):
+                bounds = row["estimated_ranges"][index]
+                reachable.append({"status": row["status"], "scenario_id": row["scenario_id"],
+                    "subject_id": row["subject_id"], "condition": row["condition"],
+                    "mode": row.get("mode"), "target": row["target"], "pathway": pathway,
+                    "reachable_min": bounds[0], "reachable_max": bounds[1],
+                    "matched": row["matched"], "failure_reason": row["reason"],
+                    "at_bounds": row["at_bounds"][index]})
+        pd.DataFrame(reachable).to_csv(target / "calibration_reachable_ranges.csv", index=False)
         rates = calibration_table.groupby(["scenario_id", "condition", "mode", "target"])["matched"].agg(
             matched="sum", attempted="size", match_rate="mean").reset_index()
         rates.to_csv(target / "calibration_match_rates.csv", index=False)
@@ -138,6 +149,19 @@ def analyze(output):
                            "fixed_first_option_valence": float(window[-1]["V_t_h"][0])})
     if mechanical_rows:
         pd.DataFrame(mechanical_rows).to_csv(target / "mechanical_comparisons.csv", index=False)
+    decomposition_rows = []
+    for artifact in trajectories:
+        for step in artifact["trajectory"]:
+            decomposition = step.get("valence_decomposition")
+            if not decomposition:
+                continue
+            for component, vector in decomposition.items():
+                decomposition_rows.append({**artifact["job"], "round_t": step["round_t"],
+                    "component": component, "valence_l1": float(np.abs(vector).sum()),
+                    "valence_l2": float(np.linalg.norm(vector)),
+                    "counterfactual_extension": bool(step.get("counterfactual_extension"))})
+    if decomposition_rows:
+        pd.DataFrame(decomposition_rows).to_csv(target / "valence_decomposition.csv", index=False)
     if comparison_round is not None:
         atomic_json(target / "unavailable_windows.json", unavailable_windows)
         if fixed_rows:

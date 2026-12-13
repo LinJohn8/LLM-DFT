@@ -242,6 +242,9 @@ def validate_config(config):
         raise ValueError("subject_ids must be a nonempty list of unique identifiers")
     if type(simulation.get("random_seed", 42)) is not int:
         raise ValueError("random_seed must be an integer")
+    for key in ("sampling_batch_id", "replicate_id"):
+        if type(simulation.get(key, 0)) is not int or simulation.get(key, 0) < 0:
+            raise ValueError(f"{key} must be a nonnegative integer")
     if type(simulation.get("signal_noise_enabled", False)) is not bool:
         raise ValueError("signal_noise_enabled must be boolean")
     if simulation.get("signal_noise_distribution", "gaussian") != "gaussian":

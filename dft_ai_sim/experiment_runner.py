@@ -237,7 +237,9 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
         for batch_index, batch in enumerate(batches):
             for replicate in range(plan["replicates"]):
                 for parameters in plan["parameter_combinations"]:
-                    base = replace(SimulationConfig(), **{**sim_defaults, "scenario_name": scenario_name})
+                    base = replace(SimulationConfig(), **{
+                        **sim_defaults, "scenario_name": scenario_name,
+                        "sampling_batch_id": batch_index, "replicate_id": replicate})
                     simulation_parameters = {key: value for key, value in parameters.items()
                                              if key not in {"confidence_override", "target_strength"}}
                     base = replace(base, **simulation_parameters)

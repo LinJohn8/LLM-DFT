@@ -258,6 +258,8 @@ class SimulationConfig:
     signal_noise_scale: float = 0.0
     ai_signal_scale: float = 1.0
     llm_requests_per_minute: float | None = None
+    sampling_batch_id: int = 0
+    replicate_id: int = 0
 
     def to_dict(self) -> Dict[str, object]:
         """Convert dataclass config into a JSON-serializable dictionary."""

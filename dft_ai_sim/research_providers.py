@@ -94,6 +94,7 @@ class SignalNoiseProvider:
             return payload
         from .research_data import random_stream
         rng = random_stream(self.config.random_seed, "artificial_ai_noise",
+                            self.config.sampling_batch_id, self.config.replicate_id,
                             subject_state.get("subject_id", ""), self.config.scenario_name, round_t)
         original_attention = np.asarray(payload["A_t_ai"], dtype=float)
         original_evaluation = np.asarray(payload["M_t_ai"], dtype=float)

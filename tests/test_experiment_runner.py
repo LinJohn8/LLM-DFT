@@ -148,6 +148,7 @@ class ExperimentRunnerTest(unittest.TestCase):
             from dft_ai_sim.research_plots import plot_experiment
             plots = plot_experiment(directory / "out", formats=("svg",))
             self.assertTrue(any("intervention_strength.svg" in path for path in plots["generated"]))
+            self.assertTrue(any("valence_decomposition.svg" in path for path in plots["generated"]))
 
     def test_user_cancellation_is_checkpointed_and_resumable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -207,6 +208,28 @@ class ExperimentRunnerTest(unittest.TestCase):
             self.assertTrue(all(record["calibration"]["matched"] for record in records))
             self.assertEqual(records[0]["calibration"]["lambda_h"], records[1]["calibration"]["lambda_h"])
             self.assertEqual(records[0]["calibration"]["beta_0"], records[1]["calibration"]["beta_0"])
+
+    def test_e1_runs_multiple_nonzero_calibration_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            data = directory / "fixture.csv"
+            pd.DataFrame({"subject_id": ["s"]}).to_csv(data, index=False)
+            config = {
+                "experiment": {"id": "e1", "conditions": ["attention_only", "evaluation_only"]},
+                "data": {"path": str(data)},
+                "simulation": {"max_rounds": 2},
+                "provider": {"provider_type": "mock", "attention": [.7, .05, .05, .1, .1],
+                             "evaluation": [[.9] * 5, [.2] * 5, [.3] * 5], "confidence": .9},
+                "calibration": {"enabled": True},
+                "parameters": {"target_strength": [.005, .01]},
+                "output": str(directory / "out"),
+            }
+            result = run_experiment(config, execute=True)
+            self.assertEqual(result["completed"], 4, result)
+            records = [json.loads(path.read_text(encoding="utf-8")) for path in
+                       (directory / "out" / "trajectories").glob("*.json")]
+            self.assertEqual({item["calibration"]["target"] for item in records}, {.005, .01})
+            self.assertTrue(all(item["calibration"]["matched"] for item in records))
 
     def test_confidence_scan_pairs_fixed_attention_and_evaluation_signals(self):
         with tempfile.TemporaryDirectory() as directory:
