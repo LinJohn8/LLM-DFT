@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pandas as pd
 
 PAIR_KEYS = ("subject_id", "scenario_id", "sampling_batch", "replicate_id", "signal_trace_id")
 
