@@ -29,6 +29,11 @@ class ExperimentRunnerTest(unittest.TestCase):
         from dft_ai_sim.experiment_config import PACKAGES
         self.assertIn("strict_dual_path_feedback_off", PACKAGES["e4"])
         self.assertIn("strict_dual_path_noise_off", PACKAGES["e4"])
+        joint = make_plan(load_config("configs/experiments/e5a_parameter_grid.json"))
+        self.assertEqual(len(joint["parameter_combinations"]), 18)
+        single = make_plan(load_config("configs/experiments/e5a_single_parameter.json"))
+        self.assertEqual(len(single["parameter_combinations"]), 3)
+        self.assertTrue(all(set(item) == {"gamma_h"} for item in single["parameter_combinations"]))
 
     def test_synthetic_execution_and_resume(self):
         with tempfile.TemporaryDirectory() as directory:

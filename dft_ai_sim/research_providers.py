@@ -125,6 +125,24 @@ class SignalNoiseProvider:
         return validate_payload(payload, original_evaluation.shape[0], original_attention.shape[0]).as_payload()
 
 
+class SignalScaleProvider:
+    def __init__(self, provider, scale):
+        self.provider, self.scale = provider, float(scale)
+
+    def generate_ai_signals(self, subject_state, round_t):
+        payload = dict(self.provider.generate_ai_signals(subject_state, round_t))
+        attention = np.asarray(payload["A_t_ai"], dtype=float)
+        evaluation = np.asarray(payload["M_t_ai"], dtype=float)
+        uniform = np.full_like(attention, 1.0 / len(attention))
+        payload["A_t_ai"] = uniform + self.scale * (attention - uniform)
+        payload["M_t_ai"] = .5 + self.scale * (evaluation - .5)
+        payload["Q_t_ai"] = .5 + self.scale * (float(payload["Q_t_ai"]) - .5)
+        audit = dict(payload.get("_audit", {}))
+        audit["signal_scale"] = {"scale": self.scale}
+        payload["_audit"] = audit
+        return validate_payload(payload, len(evaluation), len(attention)).as_payload()
+
+
 class MockProvider:
     def __init__(self, signal):
         self.signal = signal
@@ -278,10 +296,16 @@ def create_provider(spec, scenario, config, *, allow_live=False):
     checked = CheckedProvider(provider, n_options, n_attributes, task_only_context=provider_type in
         {"openai_compatible", "deepseek", "minimax_openai", "minimax_anthropic"}
         and spec.get("context_mode", "task_only") == "task_only")
-    if not getattr(config, "signal_noise_enabled", False):
+    if not getattr(config, "signal_noise_enabled", False) and np.isclose(
+            getattr(config, "ai_signal_scale", 1.0), 1.0):
         return checked
+    provider = checked
+    if not np.isclose(getattr(config, "ai_signal_scale", 1.0), 1.0):
+        provider = SignalScaleProvider(provider, config.ai_signal_scale)
+    if not getattr(config, "signal_noise_enabled", False):
+        return provider
     if getattr(config, "signal_noise_distribution", "gaussian") != "gaussian":
         raise ValueError("Unsupported artificial signal noise distribution")
     if not np.isfinite(config.signal_noise_scale) or config.signal_noise_scale < 0:
         raise ValueError("Artificial signal noise scale must be finite and nonnegative")
-    return SignalNoiseProvider(checked, config)
+    return SignalNoiseProvider(provider, config)

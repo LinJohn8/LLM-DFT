@@ -44,7 +44,7 @@ Planning and configuration validation do not run simulations or send requests.
 Execution requires `--execute`. Live providers additionally require
 `--allow-live`. Resume the same configuration with `--resume`. The E1
 example uses fixed mock signals. The E5 protocols are configured in
-`e5a_parameter_grid.json`, `e5b_conflict_tasks.json`,
+`e5a_parameter_grid.json`, `e5a_single_parameter.json`, `e5b_conflict_tasks.json`,
 `e5c_repeated_sampling.json` and `e5d_crossed_effects.json`.
 
 E6 model slots are in `configs/experiments/e6_cross_llm.example.json`. Set the

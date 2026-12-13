@@ -42,7 +42,7 @@ BOUNDS = {
     "uncertainty_ambiguity_weight": (0, 10),
 }
 PARAMETER_BOUNDS = {**BOUNDS, "confidence_override": (0, 1), "signal_noise_scale": (0, 10),
-                    "target_strength": (0, 100)}
+                    "ai_signal_scale": (0, 2), "target_strength": (0, 100)}
 LIVE_TYPES = {"openai_compatible", "deepseek", "minimax_openai", "minimax_anthropic"}
 
 
@@ -249,6 +249,10 @@ def validate_config(config):
     scale = simulation.get("signal_noise_scale", 0.0)
     if not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale < 0:
         raise ValueError("signal_noise_scale must be finite and nonnegative")
+    signal_scale = simulation.get("ai_signal_scale", 1.0)
+    if (isinstance(signal_scale, bool) or not isinstance(signal_scale, (int, float))
+            or not math.isfinite(signal_scale) or not 0 <= signal_scale <= 2):
+        raise ValueError("ai_signal_scale must be in [0, 2]")
     sampling = config.get("sampling", {})
     if not isinstance(sampling, dict) or set(sampling) - {"mode", "size", "batches", "strata"}:
         raise ValueError("Unknown sampling configuration field")

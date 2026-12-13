@@ -256,6 +256,7 @@ class SimulationConfig:
     signal_noise_enabled: bool = False
     signal_noise_distribution: str = "gaussian"
     signal_noise_scale: float = 0.0
+    ai_signal_scale: float = 1.0
     llm_requests_per_minute: float | None = None
 
     def to_dict(self) -> Dict[str, object]:

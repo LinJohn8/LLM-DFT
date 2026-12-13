@@ -161,6 +161,17 @@ class CoreTest(unittest.TestCase):
         self.assertIn("signal_noise", a["_audit"])
         self.assertFalse(np.allclose(a["M_t_ai"], np.full((3, 5), .5)))
 
+    def test_signal_scale_is_separate_from_noise(self):
+        config = replace(SimulationConfig(), ai_signal_scale=0.0, signal_noise_enabled=False)
+        spec = {"provider_type": "mock", "attention": [.7, .05, .05, .1, .1],
+                "evaluation": [[.9, .2, .4, .6, .8], [.1, .8, .3, .7, .2], [.5, .3, .8, .2, .6]],
+                "confidence": .9}
+        signal = create_provider(spec, SCENARIO_LIBRARY["wellbeing_default"], config).generate_ai_signals({}, 1)
+        np.testing.assert_allclose(signal["A_t_ai"], np.full(5, .2))
+        np.testing.assert_allclose(signal["M_t_ai"], np.full((3, 5), .5))
+        self.assertEqual(signal["Q_t_ai"], .5)
+        self.assertEqual(signal["_audit"]["signal_scale"]["scale"], 0.0)
+
     def test_output_schema_rejects_incomplete_artifacts(self):
         with self.assertRaises(ValueError):
             validate_artifact({"status": "success", "job": {}})

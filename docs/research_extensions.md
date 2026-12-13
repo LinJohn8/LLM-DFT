@@ -59,6 +59,9 @@ An E6 config can set `context_mode: synthetic_state` only when
 controlled separately with `simulation.signal_noise_enabled`,
 `simulation.signal_noise_distribution` and `simulation.signal_noise_scale`.
 Its realization and clipping audit are saved with the signal.
+The independent `simulation.ai_signal_scale` parameter shrinks or expands
+attention around uniform weights and evaluation and confidence around 0.5.
+It is available for E5 sensitivity scans and defaults to 1.0.
 Live provider request pacing is process-local, and the current runner executes
 one request at a time. A configured `requests_per_minute` limit is applied
 before each generic or legacy-adapter API request.
@@ -98,6 +101,13 @@ hash. State-adaptive signals use the realized trace as their identity. The
 E6 cross-model comparison pairs shared subjects,
 tasks, batches, replicates, conditions and parameter settings while recording
 both models' distinct signal trace IDs.
+
+E5-A supports a two-parameter lambda-by-beta grid and a separate
+single-parameter sensitivity configuration. Other bounded numeric
+`SimulationConfig` parameters can be selected through the same
+`parameters` field. Step grids use inclusive `min`, `max` and `step`
+values; joint grids are explicit and never expand automatically to every
+supported parameter.
 
 The generic live adapter and exact endpoint/provider combinations have only
 been exercised with a mock client. They require offline provider-specific
