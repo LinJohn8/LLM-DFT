@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from .config import SCENARIO_LIBRARY, SimulationConfig
-from .dynamics import build_comparison_matrix, resolve_mechanisms
+from .dynamics import build_comparison_matrix
 from .experiment_config import LIVE_TYPES, condition_settings, make_plan
 from .interventions import InterventionInput, calibrate, initial_perturbations
 from .mapping import (build_initial_attention, build_initial_evaluation, build_initial_preference,
@@ -104,8 +104,7 @@ def _mechanical(trajectory, simulation):
     dynamic_weights = [step["W_for_evaluation"] for step in trajectory]
     references = [step["M_t_ai"] for step in trajectory]
     b1 = list(replay_evaluation(initial, [fixed_w] * len(trajectory), [first_reference] * len(trajectory), simulation))
-    b2 = list(replay_evaluation(initial, dynamic_weights, references, simulation,
-                                enabled=resolve_mechanisms(simulation)[1]))
+    b2 = list(replay_evaluation(initial, dynamic_weights, references, simulation))
     output = []
     for index, step in enumerate(trajectory):
         matrices = {"b0": initial, "b1": b1[index], "b2": b2[index], "b3": step["M_t_h"]}
@@ -274,6 +273,22 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                    "model_label": config["experiment"].get("model_label"),
                                    "sampling_batch": batch_index, "replicate_id": replicate, "condition": condition,
                                    "parameters": parameters, "signal_trace_id": "pending"}
+                            provider_kind = provider_spec["provider_type"]
+                            shared_schedule = provider_kind in {"mock", "replay"}
+                            job["pair_basis"] = (
+                                "shared_signal_schedule" if shared_schedule
+                                else "shared_subject_task_randomization"
+                            )
+                            job["signal_schedule_id"] = digest({
+                                "provider": {key: value for key, value in provider_spec.items()
+                                             if key != "confidence_override"},
+                                "input_hash": input_hash,
+                                "scenario_id": scenario_name,
+                                "subject_id": str(row["subject_id"]),
+                                "sampling_batch": batch_index,
+                                "replicate_id": replicate,
+                                "seed": seed,
+                            }) if shared_schedule else None
                             path = output / "trajectories" / (digest(job) + ".json")
                             if path.exists() and resume:
                                 existing = json.loads(path.read_text(encoding="utf-8"))
@@ -297,6 +312,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                               experiment_mode=condition if condition in {
                                                   "human_only", "attention_only", "evaluation_only"} else "full_ai",
                                               feedback_enabled=feedback_enabled,
+                                              fixed_initial_feedback=condition == "strict_dual_path_feedback_fixed",
                                               noise_scale=base.noise_scale if condition_noise_scale is None
                                               else condition_noise_scale)
                             if calibration_result and calibration_result["matched"]:
@@ -368,6 +384,13 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                 mechanical = _mechanical(trajectory, current) if plan["experiment"] == "e3" else None
                                 artifact = {"job": job, "configuration_hash": identity, "status": "success",
                                             "result": result, "calibration": calibration_result, "mechanical": mechanical}
+                                artifact["mechanisms"] = {
+                                    "attention": a, "evaluation": e, "ai_uncertainty": u,
+                                    "coupling": coupling,
+                                    "feedback": ("identity" if not feedback_enabled else
+                                                 "initial" if current.fixed_initial_feedback else current.feedback_mode),
+                                    "uncertainty": current.uncertainty_mode, "process_noise_scale": current.noise_scale,
+                                }
                                 artifact["realized_trace_hash"] = realized_trace
                                 if config.get("logging", {}).get("save_trajectory", True):
                                     artifact["trajectory"], artifact["signals"] = trajectory, signals

@@ -23,6 +23,12 @@ The nullable `use_ai_attention`, `use_ai_evaluation` and
 `use_ai_uncertainty` fields inherit the historical condition when unset.
 `coupling_mode` accepts `dynamic`, `initial` and `uniform`. Only
 evaluation's weight input changes. Valence continues to use dynamic attention.
+E4's fixed-feedback condition holds the matrix built from each subject's
+initial evaluation and uncertainty constant over all rounds. Its feedback-off
+condition uses the identity matrix, which preserves previous preference
+while removing feedback competition.
+The E4 example explicitly lists dynamic, initial and uniform coupling, feedback
+off, fixed-initial feedback and noise-off conditions.
 
 Calibration searches the mean initial deterministic valence perturbation of
 the supplied cases. One case gives per-subject calibration. Multiple cases give

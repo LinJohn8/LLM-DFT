@@ -20,6 +20,7 @@ CONDITIONS = {
     "decoupled_dual_path": (True, True, False, "initial", True, None),
     "uniform_dual_path": (True, True, False, "uniform", True, None),
     "strict_dual_path_feedback_off": (True, True, False, "dynamic", False, None),
+    "strict_dual_path_feedback_fixed": (True, True, False, "dynamic", True, None),
     "strict_dual_path_noise_off": (True, True, False, "dynamic", True, 0.0),
 }
 
@@ -74,7 +75,12 @@ def parameter_values(name, spec):
         count = (stop - start) // step + 1
         if count > 10000:
             raise ValueError(f"Grid for {name} exceeds 10000 values")
-        return [float(start + index * step) for index in range(int(count))]
+        values = [float(start + index * step) for index in range(int(count))]
+        if Decimal(str(values[-1])) != stop:
+            if len(values) == 10000:
+                raise ValueError(f"Grid for {name} exceeds 10000 values")
+            values.append(float(stop))
+        return values
     return spec
 
 

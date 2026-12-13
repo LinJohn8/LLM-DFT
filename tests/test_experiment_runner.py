@@ -9,6 +9,7 @@ import pandas as pd
 
 from dft_ai_sim.cli import main
 from dft_ai_sim.experiment_config import load_config, make_plan
+from dft_ai_sim.experiment_config import parameter_values
 from dft_ai_sim.experiment_runner import run_experiment
 from dft_ai_sim.experiment_analysis import analyze
 from dft_ai_sim.scenarios import resolve_scenario, conflict_metrics
@@ -16,6 +17,8 @@ from dft_ai_sim.scenarios import resolve_scenario, conflict_metrics
 
 class ExperimentRunnerTest(unittest.TestCase):
     def test_examples_validate_and_plan(self):
+        self.assertEqual(parameter_values("gamma_h", {"min": .1, "max": .25, "step": .1}),
+                         [.1, .2, .25])
         for path in Path("configs/experiments").glob("*.json"):
             config = load_config(path)
             if config["provider"]["provider_type"] == "multi":
@@ -28,6 +31,7 @@ class ExperimentRunnerTest(unittest.TestCase):
                                    "configs/experiments/e6_cross_llm.example.json"]), 0)
         from dft_ai_sim.experiment_config import PACKAGES
         self.assertIn("strict_dual_path_feedback_off", PACKAGES["e4"])
+        self.assertIn("strict_dual_path_feedback_fixed", PACKAGES["e4"])
         self.assertIn("strict_dual_path_noise_off", PACKAGES["e4"])
         joint = make_plan(load_config("configs/experiments/e5a_parameter_grid.json"))
         self.assertEqual(len(joint["parameter_combinations"]), 18)
@@ -104,6 +108,21 @@ class ExperimentRunnerTest(unittest.TestCase):
             from dft_ai_sim.research_plots import plot_experiment
             plots = plot_experiment(Path(config["output"]), formats=("png",))
             self.assertTrue(any("mechanical_baselines" in name for name in plots["generated"]))
+
+    def test_mechanical_replay_is_independent_of_dft_evaluation_switch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            data = directory / "fixture.csv"
+            pd.DataFrame({"subject_id": ["s"]}).to_csv(data, index=False)
+            config = {"experiment": {"id": "e3", "conditions": ["human_only"]},
+                      "data": {"path": str(data)}, "simulation": {"max_rounds": 2},
+                      "provider": {"provider_type": "mock", "attention": [.2] * 5,
+                                   "evaluation": [[.9] * 5, [.2] * 5, [.3] * 5], "confidence": .8},
+                      "output": str(directory / "out")}
+            self.assertEqual(run_experiment(config, execute=True)["failed"], 0)
+            path = next((directory / "out" / "trajectories").glob("*.json"))
+            record = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(record["mechanical"][0]["b2_matches_b3"])
 
     def test_failed_replay_is_recorded_and_resume_retries(self):
         with tempfile.TemporaryDirectory() as directory:

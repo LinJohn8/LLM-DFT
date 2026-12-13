@@ -45,7 +45,8 @@ def validate_artifact(artifact):
         if len(trajectory) != len(signals):
             raise ValueError("Trajectory and signal counts differ")
         for step in trajectory:
-            for field in ("round_t", "W_t_h", "M_t_h", "U_t_h", "S_t_h", "V_t_h", "P_t_h"):
+            for field in ("round_t", "W0_h", "M0_h", "P0_h", "U0_h",
+                          "W_t_h", "M_t_h", "U_t_h", "S_t_h", "V_t_h", "P_t_h"):
                 if field not in step:
                     raise ValueError(f"Trajectory step is missing {field}")
         for signal in signals:

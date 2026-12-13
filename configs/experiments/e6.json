@@ -19,7 +19,21 @@
     "wellbeing_default"
   ],
   "provider": {
-    "provider_type": "rule"
+    "provider_type": "multi",
+    "models": {
+      "rule_baseline": {
+        "enabled": true,
+        "provider_type": "rule"
+      },
+      "model_01": {
+        "enabled": false,
+        "provider_type": "openai_compatible",
+        "model_id": "configure-model-id",
+        "base_url": "https://api.example.invalid/v1",
+        "api_key_env": "LLM_MODEL_01_API_KEY",
+        "generation_mode": "unified_call"
+      }
+    }
   },
   "logging": {
     "save_trajectory": true

@@ -253,6 +253,7 @@ class SimulationConfig:
     use_ai_uncertainty: bool | None = None
     coupling_mode: str = "dynamic"
     feedback_enabled: bool = True
+    fixed_initial_feedback: bool = False
     signal_noise_enabled: bool = False
     signal_noise_distribution: str = "gaussian"
     signal_noise_scale: float = 0.0

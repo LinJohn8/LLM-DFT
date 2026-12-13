@@ -252,14 +252,20 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
     threshold_rows = []
     if threshold_path.exists():
         for summary in json.loads(threshold_path.read_text(encoding="utf-8")):
+            stratum = (f"{summary['condition']} / {summary['scenario_id']} / "
+                       f"{summary['parameters']}")
+            if summary.get("model_label"):
+                stratum += f" / {summary['model_label']}"
             threshold_rows.extend({"round": point["round"], "survival": point["survival"],
                                    "lower": point.get("survival_ci", [None, None])[0],
                                    "upper": point.get("survival_ci", [None, None])[1],
-                                   "condition": summary["condition"]} for point in summary["survival_curve"])
+                                   "condition": summary["condition"], "stratum": stratum}
+                                  for point in summary["survival_curve"])
     def time_plot(ax, frame):
-        for condition, group in frame.groupby("condition"):
+        for stratum, group in frame.groupby("stratum", sort=True):
             group = group.sort_values("round")
-            ax.plot(group["round"], group["survival"], label=condition, color=COLORS.get(condition))
+            condition = group["condition"].iloc[0]
+            ax.plot(group["round"], group["survival"], label=stratum, color=COLORS.get(condition))
             if group["lower"].notna().all() and group["upper"].notna().all():
                 ax.fill_between(group["round"], group["lower"], group["upper"],
                                 color=COLORS.get(condition), alpha=.16)
@@ -287,11 +293,62 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.plot(group["confidence"], group["mean"], marker="o",
                 label=f"{condition} / {metric}")
         for (condition, metric), group in f.groupby(["condition", "metric"])])
-    # Scenario task strata are read from the stored task manifest.
+    valid_results = results[results["status"] == "success"].copy()
+    pair_keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id",
+                 "signal_trace_id", "parameters"]
+    paired_rows = []
+    strata = ["scenario_id", "parameters", "model_label"]
+    for (scenario_id, parameters, model_label), group in valid_results.groupby(strata, sort=True, dropna=False):
+        human = group[group["condition"] == "human_only"]
+        for condition, treatment in group[group["condition"] != "human_only"].groupby("condition", sort=True):
+            paired = treatment.merge(human, on=pair_keys, how="inner", validate="one_to_one",
+                                     suffixes=("_treatment", "_human"))
+            for metric in ("preference_margin", "observed_rounds"):
+                treatment_col, human_col = f"{metric}_treatment", f"{metric}_human"
+                if treatment_col not in paired or human_col not in paired:
+                    continue
+                for _, row in paired.dropna(subset=[treatment_col, human_col]).iterrows():
+                    paired_rows.append({"scenario_id": scenario_id, "parameters": parameters,
+                        "model_label": model_label,
+                        "condition": condition, "subject_id": row["subject_id"],
+                        "metric": metric, "difference": float(row[treatment_col] - row[human_col])})
+    paired_subjects = pd.DataFrame(paired_rows)
+    def paired_subject_plot(ax, frame):
+        groups = list(frame.groupby(["scenario_id", "parameters", "model_label", "metric", "condition"],
+                                    sort=True, dropna=False))
+        labels = []
+        for index, ((scenario, parameters, model, metric, condition), group) in enumerate(groups):
+            ax.scatter(np.full(len(group), index), group["difference"],
+                       color=COLORS.get(condition, COLORS["additional"]), alpha=.7)
+            model_text = f"\n{model}" if pd.notna(model) else ""
+            labels.append(f"{scenario}{model_text}\n{parameters}\n{metric}\n{condition}")
+        ax.axhline(0, color="#777777", linewidth=1)
+        ax.set_xticks(range(len(groups)), labels, rotation=90)
+        ax.set_ylabel("Paired difference from Human Only")
+    save("paired_subject_effects", paired_subjects, paired_subject_plot)
     for path in sorted((root / "scenarios").glob("*.json")):
         scenario = json.loads(path.read_text(encoding="utf-8"))
         conflict_rows.append({"scenario_id": scenario["scenario_id"],
+                              "conflict_level": scenario["definition"].get("conflict_level", "registered"),
                               **scenario.get("conflict_metrics", {})})
-    save("task_conflicts", pd.DataFrame(conflict_rows), lambda ax, f: ax.bar(
-        f["scenario_id"], f["attribute_tradeoff_fraction"], color=COLORS["additional"]))
+    conflict_data = pd.DataFrame(conflict_rows)
+    def conflict_plot(ax, frame):
+        metrics = ["attribute_tradeoff_fraction", "uniform_utility_gap",
+                   "subject_mean_top_gap", "subject_min_top_gap"]
+        x = np.arange(len(frame))
+        width = .8 / len(metrics)
+        for index, metric in enumerate(metrics):
+            if metric in frame:
+                ax.bar(x + index * width, frame[metric], width=width, label=metric.replace("_", " "))
+        ax.set_xticks(x + width * (len(metrics) - 1) / 2,
+                      frame["conflict_level"].astype(str) + "\n" + frame["scenario_id"].astype(str))
+        ax.legend()
+    save("task_conflicts", conflict_data, conflict_plot)
+    if len(paired_subjects) and len(conflict_data):
+        by_conflict = paired_subjects.merge(conflict_data[["scenario_id", "conflict_level"]],
+                                             on="scenario_id", how="left", validate="many_to_one")
+        save("effects_by_task_conflict", by_conflict, lambda ax, frame: [
+            ax.scatter(np.full(len(group), index), group["difference"],
+                       color=COLORS["additional"], alpha=.7)
+            for index, (_, group) in enumerate(frame.groupby(["metric", "conflict_level"], sort=True))])
     return {"generated": generated, "unavailable": sorted(set(unavailable))}

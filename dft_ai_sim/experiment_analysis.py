@@ -6,10 +6,34 @@ from pathlib import Path
 
 import pandas as pd
 import numpy as np
+from .mechanical_baseline import evaluation_metrics
 
 from .experiment_runner import atomic_json
 from .research_statistics import (threshold_summary, paired_differences, paired_summary,
                                   paired_sign_flip_test, holm_adjust)
+
+PAIR_KEYS = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "parameters", "model_label"]
+CROSS_MODEL_PAIR_KEYS = [key for key in PAIR_KEYS if key != "model_label"]
+
+
+def _pair_trace_audit(left, right, keys):
+    trace_fields = ["signal_trace_id", "signal_schedule_id", "pair_basis"]
+    left_trace = left[keys + trace_fields].rename(columns={
+        field: field + "_left" for field in trace_fields})
+    right_trace = right[keys + trace_fields].rename(columns={
+        field: field + "_right" for field in trace_fields})
+    joined = left_trace.merge(right_trace, on=keys, how="inner", validate="one_to_one")
+    return [{
+        "signal_trace_id_left": row["signal_trace_id_left"],
+        "signal_trace_id_right": row["signal_trace_id_right"],
+        "signal_schedule_id_left": row["signal_schedule_id_left"],
+        "signal_schedule_id_right": row["signal_schedule_id_right"],
+        "pair_basis_left": row["pair_basis_left"],
+        "pair_basis_right": row["pair_basis_right"],
+        "same_realized_signal_trace": row["signal_trace_id_left"] == row["signal_trace_id_right"],
+        "shared_signal_schedule": row["signal_schedule_id_left"] is not None
+            and row["signal_schedule_id_left"] == row["signal_schedule_id_right"],
+    } for row in joined.to_dict("records")]
 
 
 def load_results(output):
@@ -31,6 +55,7 @@ def load_results(output):
         row["parameters"] = json.dumps(row["parameters"], sort_keys=True)
         if artifact["status"] == "success":
             row.update(artifact["result"])
+            row["subject_id"] = str(artifact["job"]["subject_id"])
             trajectory = [step for step in artifact.get("trajectory", []) if not step.get("counterfactual_extension")]
             if trajectory:
                 preferences = np.asarray([step["P_t_h"] for step in trajectory], dtype=float)
@@ -40,6 +65,34 @@ def load_results(output):
                 row["margin_auc_observed"] = float(np.trapezoid(margins, dx=1)) if len(margins) > 1 else 0.0
                 row["margin_auc_window_rounds"] = len(margins)
                 row["valence_first_option_at_round_1"] = float(trajectory[0]["V_t_h"][0])
+                first, last = trajectory[0], trajectory[-1]
+                initial_preference = np.asarray(first.get("P0_h", first["P_t_h"]), dtype=float)
+                initial_order = np.sort(initial_preference)
+                row["initial_preference_margin"] = (
+                    float(initial_order[-1] - initial_order[-2]) if len(initial_order) > 1 else float(initial_order[-1]))
+                row["final_uncertainty_mean"] = float(np.asarray(last["U_t_h"], dtype=float).mean())
+                row["initial_uncertainty_mean"] = float(np.asarray(first.get("U0_h", last["U_t_h"]),
+                                                                    dtype=float).mean())
+                row["observed_process_noise_l2"] = float(np.linalg.norm(
+                    [step["epsilon_t"] for step in trajectory]))
+                row["decision_round"] = int(artifact["result"]["decision_round"])
+                row["first_hit_round"] = artifact["result"].get("first_hit_round")
+                row["observed_rounds"] = int(artifact["result"]["observed_rounds"])
+                metrics = evaluation_metrics(
+                    np.asarray(first["M0_h"], dtype=float),
+                    np.asarray(last["M_t_h"], dtype=float),
+                    np.asarray(last["M_t_ai"], dtype=float),
+                    np.asarray(first["W0_h"], dtype=float),
+                    choice=first["option_names"].index(artifact["result"]["final_choice"]),
+                )
+                row["initial_evaluation_alignment"] = metrics["initial_alignment"]
+                row["final_evaluation_alignment"] = metrics["final_alignment"]
+                row["evaluation_alignment_change"] = metrics["alignment_change"]
+                row["evaluation_distance_frobenius"] = metrics["frobenius_distance"]
+                row["evaluation_distance_l1"] = metrics["l1_distance"]
+                row["evaluation_normalized_distance_reduction"] = metrics["normalized_distance_reduction"]
+                row["evaluation_ranking_agreement"] = metrics["ranking_agreement"]
+                row["evaluation_choice_agreement"] = metrics["choice_agreement"]
         else:
             row["stop_reason"] = artifact.get("stop_reason", artifact["status"])
         records.append(row)
@@ -52,7 +105,7 @@ def analyze(output):
     target = output / "analysis"
     target.mkdir(parents=True, exist_ok=True)
     results.to_csv(target / "subjects.csv", index=False)
-    valid = results[results["status"] == "success"]
+    valid = results[results["status"] == "success"].copy()
     summaries = []
     manifest_path = output / "manifest.json"
     if manifest_path.exists():
@@ -66,9 +119,10 @@ def analyze(output):
     settings = manifest["configuration"].get("analysis", {})
     bootstrap_samples = settings.get("bootstrap_samples", 1000)
     comparison_round = settings.get("comparison_round")
-    for keys, group in valid.groupby(["scenario_id", "condition", "parameters"], sort=True):
+    summary_fields = ["scenario_id", "condition", "parameters", "model_label"]
+    for keys, group in valid.groupby(summary_fields, sort=True, dropna=False):
         summary = threshold_summary(group, horizon, bootstrap_samples=bootstrap_samples)
-        summaries.append(dict(zip(("scenario_id", "condition", "parameters"), keys), **summary))
+        summaries.append(dict(zip(summary_fields, (None if pd.isna(key) else key for key in keys)), **summary))
     atomic_json(target / "threshold_summary.json", summaries)
     if manifest["plan"]["experiment"] == "e0":
         reference = manifest.get("historical_reference")
@@ -168,26 +222,34 @@ def analyze(output):
             fixed = pd.DataFrame(fixed_rows)
             fixed.to_csv(target / "fixed_round.csv", index=False)
             fixed["parameters"] = fixed["parameters"].map(lambda value: json.dumps(value, sort_keys=True))
-            identity_fields = ["subject_id", "scenario_id", "sampling_batch", "replicate_id",
-                               "signal_trace_id", "condition", "parameters", "model_label"]
+            identity_fields = PAIR_KEYS + ["condition"]
             valid = valid.merge(fixed[identity_fields + ["fixed_preference_margin", "fixed_margin_auc",
                                                           "fixed_first_option_valence"]],
                                 on=identity_fields, how="left", validate="one_to_one")
     paired_trajectory_metrics = []
-    pair_keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id",
-                 "signal_trace_id", "parameters"]
+    pair_keys = PAIR_KEYS
     indexed = {}
     for artifact in trajectories:
         job = artifact["job"]
         key = tuple(json.dumps(job.get(name), sort_keys=True) if name == "parameters" else job.get(name)
                     for name in pair_keys)
-        indexed.setdefault(key, {})[job["condition"]] = artifact["trajectory"]
+        indexed.setdefault(key, {})[job["condition"]] = {
+            "trajectory": artifact["trajectory"], "job": job
+        }
     for key, conditions in indexed.items():
         if "human_only" not in conditions:
             continue
-        actual = {condition: [step for step in steps if not step.get("counterfactual_extension")]
-                  for condition, steps in conditions.items()}
-        window = min([5, *(len(steps) for steps in actual.values())])
+        actual = {
+            condition: [step for step in value["trajectory"] if not step.get("counterfactual_extension")]
+            for condition, value in conditions.items()
+        }
+        window = comparison_round or min([5, *(len(steps) for steps in actual.values())])
+        if window > min(len(steps) for steps in actual.values()):
+            unavailable_windows.append({
+                **dict(zip(pair_keys, key)), "comparison_round": window,
+                "reason": "no common observed window in every condition",
+            })
+            continue
         if window == 0:
             continue
         baseline = np.asarray([step["P_t_h"] for step in actual["human_only"][:window]], dtype=float)
@@ -201,22 +263,17 @@ def analyze(output):
                 **dict(zip(pair_keys, key)), "condition": condition, "common_observed_rounds": window,
                 "early_stage_divergence_l2": effect, "margin_auc_common_window": auc,
                 "margin_auc_human": float(np.trapezoid(baseline_margins)) if window > 1 else 0.0,
+                "signal_trace_id": conditions[condition]["job"]["signal_trace_id"],
+                "signal_schedule_id": conditions[condition]["job"].get("signal_schedule_id"),
+                "pair_basis": conditions[condition]["job"].get("pair_basis"),
             })
     if paired_trajectory_metrics:
-        trajectory_metrics = pd.DataFrame(paired_trajectory_metrics).drop_duplicates(
-            subset=pair_keys + ["condition"], keep="first")
+        trajectory_metrics = pd.DataFrame(paired_trajectory_metrics)
         trajectory_metrics.to_csv(target / "paired_trajectory_metrics.csv", index=False)
-        lookup = trajectory_metrics.set_index(pair_keys + ["condition"])
-        for metric in ("early_stage_divergence_l2", "margin_auc_common_window"):
-            valid[metric] = [
-                lookup.loc[tuple([row[key] if key != "parameters" else json.dumps(
-                    json.loads(row[key]), sort_keys=True) for key in pair_keys] + [row["condition"]]), metric]
-                if tuple([row[key] if key != "parameters" else json.dumps(
-                    json.loads(row[key]), sort_keys=True) for key in pair_keys] + [row["condition"]]) in lookup.index
-                else np.nan
-                for _, row in valid.iterrows()
-            ]
-    comparisons, incomplete_pairs = [], []
+        join_fields = pair_keys + ["condition"]
+        valid = valid.merge(trajectory_metrics[join_fields + ["early_stage_divergence_l2",
+                            "margin_auc_common_window"]], on=join_fields, how="left", validate="one_to_one")
+    comparisons, incomplete_pairs, pair_diagnostics = [], [], []
     if valid["model_label"].notna().any():
         model_summary = valid.groupby("model_label", dropna=False).agg(
             trajectories=("subject_id", "size"), threshold_rate=("threshold_reached", "mean"),
@@ -224,13 +281,19 @@ def analyze(output):
             mean_preference_margin=("preference_margin", "mean")).reset_index()
         model_summary.to_csv(target / "cross_model_summary.csv", index=False)
         cross_pairs = []
-        pair_keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "condition", "parameters"]
+        pair_keys = CROSS_MODEL_PAIR_KEYS + ["condition"]
         labels = sorted(valid["model_label"].dropna().unique())
         for left_index, left_label in enumerate(labels):
             for right_label in labels[left_index + 1:]:
                 left = valid[valid["model_label"] == left_label]
                 right = valid[valid["model_label"] == right_label]
-                for metric in ("threshold_reached", "observed_rounds", "preference_margin"):
+                for metric in ("threshold_reached", "observed_rounds", "preference_margin",
+                               "initial_preference_margin", "final_uncertainty_mean",
+                               "initial_uncertainty_mean", "observed_process_noise_l2",
+                               "initial_evaluation_alignment", "final_evaluation_alignment",
+                               "evaluation_alignment_change", "evaluation_distance_frobenius",
+                               "evaluation_distance_l1", "evaluation_normalized_distance_reduction",
+                               "evaluation_ranking_agreement", "evaluation_choice_agreement"):
                     try:
                         pairs = paired_differences(left, right, metric, keys=pair_keys)
                     except ValueError as exc:
@@ -241,12 +304,9 @@ def analyze(output):
                         continue
                     summary = paired_summary(pairs, cluster="subject_id", bootstrap_samples=1000)
                     test = paired_sign_flip_test(pairs, cluster="subject_id", permutations=1000)
-                    trace_pairs = left[pair_keys + ["signal_trace_id"]].merge(
-                        right[pair_keys + ["signal_trace_id"]], on=pair_keys, validate="one_to_one",
-                        suffixes=("_left", "_right"))
+                    trace_pairs = _pair_trace_audit(left, right, pair_keys)
                     cross_pairs.append({"model_left": left_label, "model_right": right_label,
-                                        "metric": metric, "signal_trace_ids": trace_pairs[
-                                            ["signal_trace_id_left", "signal_trace_id_right"]].values.tolist(),
+                                        "metric": metric, "signal_trace_audit": trace_pairs,
                                         **summary, "p_value": test["p_value"]})
         atomic_json(target / "cross_model_paired.json", cross_pairs)
         if cross_pairs:
@@ -256,7 +316,7 @@ def analyze(output):
             atomic_json(target / "cross_model_paired.json", cross_pairs)
     interaction_rows = []
     required = ["human_only", "attention_only", "evaluation_only", "strict_dual_path"]
-    keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "signal_trace_id", "parameters"]
+    keys = PAIR_KEYS
     for metric in ("threshold_reached", "observed_rounds", "valence_first_option_at_round_1",
                    "early_stage_divergence_l2", "margin_auc_common_window", "fixed_preference_margin",
                    "fixed_margin_auc", "fixed_first_option_valence"):
@@ -279,27 +339,46 @@ def analyze(output):
         interaction_frame = pd.DataFrame(interaction_rows)
         interaction_frame.to_csv(target / "interactions.csv", index=False)
         interaction_summary = []
-        for keys, group in interaction_frame.groupby(["scenario_id", "parameters", "metric"], sort=True):
+        for keys, group in interaction_frame.groupby(
+                ["scenario_id", "parameters", "metric", "model_label"], sort=True, dropna=False):
             effect = group.rename(columns={"interaction": "difference"})
             summary = paired_summary(effect, cluster="subject_id", bootstrap_samples=bootstrap_samples)
             test = paired_sign_flip_test(effect, cluster="subject_id", permutations=1000)
             interaction_summary.append({"scenario_id": keys[0], "parameters": keys[1], "metric": keys[2],
+                                        "model_label": None if pd.isna(keys[3]) else keys[3],
                                         **summary, "p_value": test["p_value"]})
         adjusted = holm_adjust([row["p_value"] for row in interaction_summary])
         for row, value in zip(interaction_summary, adjusted):
             row["p_value_holm"] = value
         atomic_json(target / "interaction_summary.json", interaction_summary)
-    pair_keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "signal_trace_id"]
-    for keys, group in valid.groupby(["scenario_id", "parameters"], sort=True):
+    for keys, group in valid.groupby(["scenario_id", "parameters", "model_label"], sort=True, dropna=False):
         baseline = group[group["condition"] == "human_only"]
         if baseline.empty:
             continue
         for condition in sorted(set(group["condition"]) - {"human_only"}):
             treatment = group[group["condition"] == condition]
-            for metric in ("observed_rounds", "threshold_reached",
+            for metric in ("observed_rounds", "threshold_reached", "preference_margin",
+                           "initial_preference_margin", "final_uncertainty_mean",
+                           "initial_uncertainty_mean", "observed_process_noise_l2",
+                           "initial_evaluation_alignment", "final_evaluation_alignment",
+                           "evaluation_alignment_change", "evaluation_distance_frobenius",
+                           "evaluation_distance_l1", "evaluation_normalized_distance_reduction",
+                           "evaluation_ranking_agreement", "evaluation_choice_agreement",
                            "early_stage_divergence_l2", "margin_auc_common_window"):
                 try:
-                    pairs = paired_differences(treatment, baseline, metric, keys=pair_keys)
+                    paired = treatment.merge(baseline, on=PAIR_KEYS, how="inner",
+                                             validate="one_to_one", suffixes=("_treatment", "_baseline"))
+                    if paired.empty:
+                        continue
+                    pair_diagnostics.extend(_pair_trace_audit(treatment, baseline, PAIR_KEYS))
+                    pairs = pd.DataFrame({**{key: paired[key] for key in PAIR_KEYS},
+                        metric + "_left": paired[metric + "_treatment"],
+                        metric + "_right": paired[metric + "_baseline"]})
+                    pairs["difference"] = (
+                        pd.to_numeric(pairs[metric + "_left"], errors="raise").astype(float)
+                        - pd.to_numeric(pairs[metric + "_right"], errors="raise").astype(float)
+                    )
+                    pairs = pairs[np.isfinite(pairs["difference"])]
                 except ValueError as exc:
                     incomplete_pairs.append({"scenario_id": keys[0], "parameters": keys[1],
                                              "condition": condition, "metric": metric, "reason": str(exc)})
@@ -309,6 +388,7 @@ def analyze(output):
                 summary = paired_summary(pairs, cluster="subject_id", bootstrap_samples=1000)
                 test = paired_sign_flip_test(pairs, cluster="subject_id", permutations=1000)
                 comparisons.append({"scenario_id": keys[0], "parameters": keys[1],
+                                    "model_label": None if pd.isna(keys[2]) else keys[2],
                                     "condition": condition, "reference": "human_only", "metric": metric,
                                     **summary, "p_value": test["p_value"]})
     if comparisons:
@@ -348,24 +428,37 @@ def analyze(output):
                 row["p_value_holm"] = value
         atomic_json(target / "confidence_scan.json", confidence_rows)
     atomic_json(target / "incomplete_pairs.json", incomplete_pairs)
-    pair_keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "signal_trace_id"]
+    atomic_json(target / "signal_pair_diagnostics.json", pair_diagnostics)
     margin = settings.get("equivalence_margin")
     if margin is not None and "parameter_combinations" in manifest.get("plan", {}):
         robustness = []
-        for keys, group in valid.groupby(["scenario_id", "parameters"], sort=True):
+        for keys, group in valid.groupby(["scenario_id", "parameters", "model_label"], sort=True, dropna=False):
             attention, evaluation = (group[group["condition"] == condition] for condition in
                                      ("attention_only", "evaluation_only"))
-            for metric in ("observed_rounds", "preference_margin"):
+            for metric in ("observed_rounds", "preference_margin", "initial_preference_margin",
+                           "evaluation_alignment_change", "final_uncertainty_mean"):
                 try:
-                    pairs = paired_differences(attention, evaluation, metric, keys=pair_keys)
+                    paired = attention.merge(evaluation, on=PAIR_KEYS, how="inner",
+                                             validate="one_to_one", suffixes=("_attention", "_evaluation"))
                 except ValueError:
                     continue
+                if paired.empty:
+                    continue
+                pairs = pd.DataFrame({**{key: paired[key] for key in PAIR_KEYS},
+                    metric + "_left": paired[metric + "_attention"],
+                    metric + "_right": paired[metric + "_evaluation"]})
+                pairs["difference"] = (
+                    pd.to_numeric(pairs[metric + "_left"], errors="raise").astype(float)
+                    - pd.to_numeric(pairs[metric + "_right"], errors="raise").astype(float)
+                )
+                pairs = pairs[np.isfinite(pairs["difference"])]
                 if pairs.empty:
                     continue
                 differences = pairs["difference"].to_numpy(dtype=float)
                 effect = paired_summary(pairs, cluster="subject_id", bootstrap_samples=1000)
                 test = paired_sign_flip_test(pairs, cluster="subject_id", permutations=1000)
-                robustness.append({"scenario_id": keys[0], "parameters": keys[1], "metric": metric,
+                robustness.append({"scenario_id": keys[0], "parameters": keys[1],
+                    "model_label": None if pd.isna(keys[2]) else keys[2], "metric": metric,
                     "n_pairs": len(differences), "difference_mean": float(differences.mean()),
                     "result_reversal_fraction": float(np.mean(differences > 0)),
                     "near_equivalent_fraction": float(np.mean(np.abs(differences) <= margin)),

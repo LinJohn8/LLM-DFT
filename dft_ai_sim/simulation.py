@@ -207,6 +207,12 @@ def run_single_subject_simulation(
     final_round = int(config.max_rounds)
     final_preference = None
     cumulative_strength = np.zeros(2)
+    feedback_enabled = getattr(config, "feedback_enabled", True)
+    fixed_feedback = None
+    if not feedback_enabled:
+        fixed_feedback = np.eye(num_options)
+    elif getattr(config, "fixed_initial_feedback", False):
+        fixed_feedback = build_feedback_matrix(M0_h, U_t_h, config)
 
     for round_t in range(1, int(config.max_rounds) + 1):
         if cancel_check is not None and cancel_check():
@@ -248,8 +254,7 @@ def run_single_subject_simulation(
             history={"M_history": m_history},
             params=config,
         )
-        S_t_h = (build_feedback_matrix(M_t1_h, U_t1_h, config)
-                 if getattr(config, "feedback_enabled", True) else np.eye(num_options))
+        S_t_h = build_feedback_matrix(M_t1_h, U_t1_h, config) if fixed_feedback is None else fixed_feedback
         base_noise = paired_noise(round_t, num_options) if paired_noise is not None else None
         sigma = process_noise_scale(U_t1_h, config) if base_noise is not None else None
         epsilon_t = compute_process_noise(U_t1_h, config, rng) if base_noise is None else sigma * base_noise
@@ -283,6 +288,8 @@ def run_single_subject_simulation(
             "C": C.copy(),
             "W0_h": W0_h.copy(),
             "M0_h": M0_h.copy(),
+            "P0_h": build_initial_preference(attribute_profile, scenario_config),
+            "U0_h": build_initial_uncertainty(attribute_profile, scenario_config),
             "W_t_h": W_t1_h.copy(),
             "M_t_h": M_t1_h.copy(),
             "P_t_h": P_t1_h.copy(),

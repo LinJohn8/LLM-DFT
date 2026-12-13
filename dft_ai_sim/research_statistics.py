@@ -102,8 +102,13 @@ def threshold_summary(results, horizon, *, cluster="subject_id", bootstrap_sampl
         point["survival_ci"] = [float(survival_intervals[0, index]),
                                 float(survival_intervals[1, index])]
     identifiable = observed.max() >= horizon or survival == 0.0
+    hit_rounds = rounds[reached]
     return {"n_eligible": len(eligible), "n_excluded": len(results) - len(eligible),
             "threshold_reached_fraction": float(reached.mean()), "horizon": horizon,
+            "threshold_not_reached_fraction": float((~reached).mean()),
+            "mean_truncated_observed_rounds": float(observed.mean()),
+            "mean_first_hit_round": float(hit_rounds.mean()) if len(hit_rounds) else None,
+            "median_first_hit_round": float(np.median(hit_rounds)) if len(hit_rounds) else None,
             "threshold_rate_ci": rate_interval,
             "restricted_mean_observed_time": restricted_mean if identifiable else None,
             "restricted_mean_time_ci": rmst_interval if identifiable else None,
