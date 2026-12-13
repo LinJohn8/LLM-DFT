@@ -1,0 +1,9 @@
+{
+  "models": {
+    "model_01": {"enabled": false, "provider_type": "openai_compatible", "model_id": null, "base_url": null, "api_key_env": "LLM_MODEL_01_API_KEY"},
+    "model_02": {"enabled": false, "provider_type": "openai_compatible", "model_id": null, "base_url": null, "api_key_env": "LLM_MODEL_02_API_KEY"},
+    "model_03": {"enabled": false, "provider_type": "openai_compatible", "model_id": null, "base_url": null, "api_key_env": "LLM_MODEL_03_API_KEY"},
+    "model_04": {"enabled": false, "provider_type": "openai_compatible", "model_id": null, "base_url": null, "api_key_env": "LLM_MODEL_04_API_KEY"},
+    "model_05": {"enabled": false, "provider_type": "openai_compatible", "model_id": null, "base_url": null, "api_key_env": "LLM_MODEL_05_API_KEY"}
+  }
+}

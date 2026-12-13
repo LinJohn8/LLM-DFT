@@ -5,6 +5,38 @@ from typing import Dict
 import numpy as np
 
 
+LEGACY_MECHANISMS = {
+    "human_only": (False, False, False),
+    "attention_only": (True, False, False),
+    "evaluation_only": (False, True, False),
+    "full_ai": (True, True, True),
+}
+
+
+def resolve_mechanisms(params) -> tuple[bool, bool, bool]:
+    mode = str(getattr(params, "experiment_mode", "full_ai")).strip().lower()
+    defaults = LEGACY_MECHANISMS.get(mode, LEGACY_MECHANISMS["full_ai"])
+    overrides = (getattr(params, f"use_ai_{name}", None) for name in ("attention", "evaluation", "uncertainty"))
+    return tuple(default if override is None else override for default, override in zip(defaults, overrides))
+
+
+def update_cognitive_state(w, w0, m, attention, evaluation, confidence, params, *, mechanisms=None):
+    """Return the next attention, evaluation, and the weights used for evaluation."""
+    use_attention, use_evaluation, _ = resolve_mechanisms(params) if mechanisms is None else mechanisms
+    w_next = update_attention(w, w0, attention if use_attention else w, confidence if use_attention else 0.0, params)
+    coupling = getattr(params, "coupling_mode", "dynamic")
+    if coupling == "dynamic":
+        weights = w_next
+    elif coupling == "initial":
+        weights = w0
+    elif coupling == "uniform":
+        weights = np.full_like(w0, 1.0 / len(w0))
+    else:
+        raise ValueError(f"Unknown evaluation coupling: {coupling}")
+    m_next = update_evaluation(m, evaluation, weights, params) if use_evaluation else np.clip(m, 0.0, 1.0)
+    return w_next, m_next, weights
+
+
 def update_attention(
     W_t: np.ndarray,
     W0: np.ndarray,
@@ -306,10 +338,12 @@ def compute_process_noise(U_t1: np.ndarray, params, rng: np.random.Generator) ->
     - 不确定性越高，噪声越大（heteroscedastic）。
     - 不复用其他理论参数（如 eta_h）以保持参数语义清晰。
     """
-    u = np.asarray(U_t1, dtype=float)
-    option_uncertainty = u.mean(axis=1)
-    sigma = params.noise_scale * (1.0 + option_uncertainty)
-    return rng.normal(loc=0.0, scale=sigma, size=u.shape[0])
+    sigma = process_noise_scale(U_t1, params)
+    return rng.normal(loc=0.0, scale=sigma, size=len(sigma))
+
+
+def process_noise_scale(uncertainty: np.ndarray, params) -> np.ndarray:
+    return params.noise_scale * (1.0 + np.asarray(uncertainty, dtype=float).mean(axis=1))
 
 
 def compute_valence(

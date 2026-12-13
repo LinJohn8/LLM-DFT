@@ -1,0 +1,28 @@
+{
+  "experiment": {
+    "id": "e0"
+  },
+  "data": {
+    "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
+    "mode": "legacy"
+  },
+  "sampling": {
+    "mode": "fixed",
+    "size": 10,
+    "batches": 1
+  },
+  "simulation": {
+    "max_rounds": 25,
+    "random_seed": 42
+  },
+  "scenarios": [
+    "wellbeing_default"
+  ],
+  "provider": {
+    "provider_type": "rule"
+  },
+  "logging": {
+    "save_trajectory": true
+  },
+  "output": "outputs/research/e0"
+}

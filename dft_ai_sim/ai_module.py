@@ -12,6 +12,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 from .config import ATTRIBUTE_NAMES, get_scenario_matrix
+from .rate_limit import wait_for_rate_limit
 
 
 _LLM_SEMAPHORE_LOCK = threading.Lock()
@@ -357,7 +358,12 @@ class BaseAIProvider(ABC):
                 {"ai_signal_stability_mode": "stable"},
             )
 
-        sid = int(subject_state.get("subject_id", 0) or 0)
+        subject_id = subject_state.get("subject_id", 0) or 0
+        try:
+            sid = int(subject_id)
+        except (TypeError, ValueError):
+            import hashlib
+            sid = int.from_bytes(hashlib.sha256(str(subject_id).encode("utf-8")).digest()[:8], "big")
         seed = int(getattr(self.config, "random_seed", 42)) + sid * 1009 + int(round_t) * 9173
         rng = np.random.default_rng(seed)
 
@@ -502,6 +508,9 @@ class LLMProviderBase(BaseAIProvider, ABC):
             # provider 级并发令牌，超出上限的请求在此等待。
             semaphore.acquire()
             try:
+                wait_for_rate_limit(
+                    self.provider_name, getattr(self.config, "llm_requests_per_minute", None)
+                )
                 payload = self._send_prompt(prompt_text)
                 payload["attempt"] = attempt + 1
                 self._emit_runtime_event(

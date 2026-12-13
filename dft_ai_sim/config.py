@@ -247,6 +247,17 @@ class SimulationConfig:
     )
     default_output_dir: str = "outputs"
 
+    # Explicit overrides for the research runner. None uses the historical mode.
+    use_ai_attention: bool | None = None
+    use_ai_evaluation: bool | None = None
+    use_ai_uncertainty: bool | None = None
+    coupling_mode: str = "dynamic"
+    feedback_enabled: bool = True
+    signal_noise_enabled: bool = False
+    signal_noise_distribution: str = "gaussian"
+    signal_noise_scale: float = 0.0
+    llm_requests_per_minute: float | None = None
+
     def to_dict(self) -> Dict[str, object]:
         """Convert dataclass config into a JSON-serializable dictionary."""
         return asdict(self)

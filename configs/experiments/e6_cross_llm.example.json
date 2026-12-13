@@ -1,0 +1,67 @@
+{
+  "experiment": {
+    "id": "e6"
+  },
+  "data": {
+    "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
+    "mode": "corrected"
+  },
+  "sampling": {
+    "mode": "fixed",
+    "size": 10,
+    "batches": 1
+  },
+  "simulation": {
+    "max_rounds": 25,
+    "random_seed": 42
+  },
+  "scenarios": [
+    "wellbeing_default"
+  ],
+  "provider": {
+    "provider_type": "multi",
+    "models": {
+      "model_01": {
+        "enabled": false,
+        "provider_type": "openai_compatible",
+        "model_id": "configure-model-id",
+        "base_url": "https://api.example.invalid/v1",
+        "api_key_env": "LLM_MODEL_01_API_KEY",
+        "generation_mode": "unified_call"
+      },
+      "model_02": {
+        "enabled": false,
+        "provider_type": "openai_compatible",
+        "model_id": "configure-model-id",
+        "base_url": "https://api.example.invalid/v1",
+        "api_key_env": "LLM_MODEL_02_API_KEY",
+        "generation_mode": "unified_call"
+      },
+      "model_03": {
+        "enabled": false,
+        "provider_type": "openai_compatible",
+        "model_id": "configure-model-id",
+        "base_url": "https://api.example.invalid/v1",
+        "api_key_env": "LLM_MODEL_03_API_KEY",
+        "generation_mode": "unified_call"
+      },
+      "model_04": {
+        "enabled": false,
+        "provider_type": "openai_compatible",
+        "model_id": "configure-model-id",
+        "base_url": "https://api.example.invalid/v1",
+        "api_key_env": "LLM_MODEL_04_API_KEY",
+        "generation_mode": "unified_call"
+      },
+      "model_05": {
+        "enabled": false,
+        "provider_type": "openai_compatible",
+        "model_id": "configure-model-id",
+        "base_url": "https://api.example.invalid/v1",
+        "api_key_env": "LLM_MODEL_05_API_KEY",
+        "generation_mode": "unified_call"
+      }
+    }
+  },
+  "output": "outputs/research/e6"
+}

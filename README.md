@@ -2,6 +2,76 @@
 
 [Chinese README](readme-zh.md)
 
+## Research workflow
+
+The historical entry points and four experiment modes remain available. The
+following Python modules provide building blocks for future experiments:
+
+- `dft_ai_sim.interventions` computes initial valence perturbations, bounded
+  nonzero-target calibration, and the algebraic valence decomposition.
+- `dft_ai_sim.mechanical_baseline` provides fixed-reference analytic and
+  numerical evaluation updates and separate evaluation alignment metrics.
+- `dft_ai_sim.research_providers` validates signals and supports exact-key
+  replay, mock, rule-based and guarded existing live provider adapters.
+- `dft_ai_sim.research_data` supplies an opt-in corrected preprocessing
+  protocol and independently keyed random streams.
+- `dft_ai_sim.research_statistics` supplies keyed paired comparisons,
+  clustered bootstrap intervals, interaction and threshold summaries.
+- `dft_ai_sim.research_plots` plots supplied data and exports the data used.
+
+The research CLI validates JSON configurations, previews resource use, runs
+explicitly authorized trajectories, resumes completed work, and analyzes
+recorded results. E5 has separate configurations for parameter grids, conflict
+tasks, repeated sampling and crossed effects. The existing entry points retain
+their historical provider selection, fallback, preprocessing and random-number
+behavior. The default maximum number of rounds in `SimulationConfig` is 25.
+
+The registered packages are E0 historical reproduction, E1 intervention
+calibration, E2 mechanism ablation and confidence control, E3 mechanical
+alignment, E4 path interaction and coupling, E5 robustness, and E6 cross-model
+replication. Each package uses the existing DFT simulation engine.
+
+```bash
+python -m dft_ai_sim.cli experiments list
+python -m dft_ai_sim.cli config validate --config configs/experiments/e1.json
+python -m dft_ai_sim.cli experiments plan --config configs/experiments/e1.json
+python -m dft_ai_sim.cli experiments run --config configs/experiments/e1.json --execute
+python -m dft_ai_sim.cli analyze --output outputs/research/e1
+python -m dft_ai_sim.cli plot --output outputs/research/e1
+```
+
+Planning and configuration validation do not run simulations or send requests.
+Execution requires `--execute`. Live providers additionally require
+`--allow-live`. Resume the same configuration with `--resume`. The E1
+example uses fixed mock signals. The E5 protocols are configured in
+`e5a_parameter_grid.json`, `e5b_conflict_tasks.json`,
+`e5c_repeated_sampling.json` and `e5d_crossed_effects.json`.
+
+E6 model slots are in `configs/experiments/e6_cross_llm.example.json`. Set the
+selected slots to enabled and replace their model IDs and endpoints, then
+select them with `--model`. Store credentials in the matching environment
+variables listed in `.env.example`. The example endpoints are placeholders.
+Live requests use neutral subject state by default. Real questionnaire-derived
+state is rejected for external context. External subject-state context is only
+available for datasets explicitly configured as synthetic.
+
+Each trajectory is stored under `trajectories/` with its configuration hash,
+input identities, condition, per-round DFT state, validated AI signals,
+provider diagnostics and stop reason. The manifest records preprocessing
+normalization statistics and sample overlap. Resume skips successful
+trajectories and retries failed or cancelled work. Analysis writes subject
+tables, paired comparisons, clustered bootstrap intervals, stop-time summaries,
+interaction contrasts and available plot data. Plots are exported as PNG, PDF,
+SVG and CSV from recorded results.
+
+Run the offline synthetic regression tests from the project root:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+See [the model notes](docs/research_extensions.md) for formulas and limitations.
+
 This project provides a complete runnable workflow for:
 - Reading and preprocessing wellbeing CSV data
 - Mapping records to five attributes: `health`, `social`, `achievement`, `emotion`, and `resource`

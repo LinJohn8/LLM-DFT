@@ -18,8 +18,9 @@ from .dynamics import (
     compute_local_uncertainty,
     compute_process_noise,
     compute_valence,
-    update_attention,
-    update_evaluation,
+    process_noise_scale,
+    resolve_mechanisms,
+    update_cognitive_state,
     update_preference,
 )
 from .io_utils import (
@@ -139,6 +140,13 @@ def run_single_subject_simulation(
     config,
     output_dir: str | Path,
     ai_provider,
+    *,
+    paired_noise=None,
+    round_observer=None,
+    intervention_diagnostics=False,
+    extend_trajectory=False,
+    validate_state=False,
+    cancel_check=None,
 ) -> Tuple[Dict[str, object], List[Dict[str, object]], List[Dict[str, object]]]:
     """
     功能说明:
@@ -161,11 +169,12 @@ def run_single_subject_simulation(
     - 每轮调用 AI provider 生成信号，再执行 DFT 动态更新。
     - 逐轮记录关键变量，满足停止条件后返回。
     """
-    subject_id = int(row.get("subject_id", row.name))
+    raw_id = row.get("subject_id", row.name)
+    subject_id = str(raw_id) if paired_noise is not None else int(raw_id)
     option_names, attribute_names, _ = get_scenario_matrix(scenario_config)
     num_options = len(option_names)
 
-    rng = np.random.default_rng(int(config.random_seed) + subject_id)
+    rng = None if paired_noise is not None else np.random.default_rng(int(config.random_seed) + subject_id)
 
     attribute_profile = map_row_to_attribute_profile(row, config=config)
 
@@ -185,8 +194,8 @@ def run_single_subject_simulation(
     experiment_mode = str(getattr(config, "experiment_mode", "full_ai")).strip().lower()
     if experiment_mode not in {"human_only", "attention_only", "evaluation_only", "full_ai"}:
         experiment_mode = "full_ai"
-    use_ai_attention = experiment_mode in {"attention_only", "full_ai"}
-    use_ai_evaluation = experiment_mode in {"evaluation_only", "full_ai"}
+    mechanisms = resolve_mechanisms(config)
+    use_ai_attention, use_ai_evaluation, use_ai_uncertainty = mechanisms
 
     trajectory_logs: List[Dict[str, object]] = []
     ai_logs: List[Dict[str, object]] = []
@@ -196,8 +205,14 @@ def run_single_subject_simulation(
 
     final_reason = "max_rounds_reached"
     final_round = int(config.max_rounds)
+    final_preference = None
+    cumulative_strength = np.zeros(2)
 
     for round_t in range(1, int(config.max_rounds) + 1):
+        if cancel_check is not None and cancel_check():
+            final_reason = "user_cancelled"
+            final_round = round_t - 1
+            break
         subject_state = {
             "subject_id": subject_id,
             "attribute_profile": attribute_profile,
@@ -214,19 +229,11 @@ def run_single_subject_simulation(
         M_t_ai = np.asarray(ai_payload["M_t_ai"], dtype=float)
         Q_t_ai = float(ai_payload["Q_t_ai"])
 
-        if use_ai_attention:
-            W_t1_h = update_attention(W_t_h, W0_h, A_t_ai, Q_t_ai, config)
-        else:
-            # 机制隔离实验：禁用AI attention拉动，仅保留baseline回归项。
-            W_t1_h = update_attention(W_t_h, W0_h, W_t_h, 0.0, config)
+        W_t1_h, M_t1_h, w_for_evaluation = update_cognitive_state(
+            W_t_h, W0_h, M_t_h, A_t_ai, M_t_ai, Q_t_ai, config, mechanisms=mechanisms
+        )
 
-        if use_ai_evaluation:
-            M_t1_h = update_evaluation(M_t_h, M_t_ai, W_t1_h, config)
-        else:
-            # 机制隔离实验：禁用AI evaluation修正。
-            M_t1_h = np.clip(M_t_h.copy(), 0.0, 1.0)
-
-        if experiment_mode == "full_ai":
+        if use_ai_uncertainty:
             uncertainty_ref = M_t_ai
             q_for_uncertainty = Q_t_ai
         else:
@@ -241,10 +248,17 @@ def run_single_subject_simulation(
             history={"M_history": m_history},
             params=config,
         )
-        S_t_h = build_feedback_matrix(M_t1_h, U_t1_h, config)
-        epsilon_t = compute_process_noise(U_t1_h, config, rng)
+        S_t_h = (build_feedback_matrix(M_t1_h, U_t1_h, config)
+                 if getattr(config, "feedback_enabled", True) else np.eye(num_options))
+        base_noise = paired_noise(round_t, num_options) if paired_noise is not None else None
+        sigma = process_noise_scale(U_t1_h, config) if base_noise is not None else None
+        epsilon_t = compute_process_noise(U_t1_h, config, rng) if base_noise is None else sigma * base_noise
         V_t_h = compute_valence(C, M_t1_h, W_t1_h, epsilon_t)
         P_t1_h = update_preference(P_t_h, S_t_h, V_t_h)
+        if validate_state and not all(np.isfinite(value).all() for value in (
+            W_t1_h, M_t1_h, U_t1_h, S_t_h, epsilon_t, V_t_h, P_t1_h
+        )):
+            raise FloatingPointError(f"Nonfinite DFT state at round {round_t}")
 
         decision_flag, reason, winner_idx, max_pref = check_stopping_rule(
             P_t1_h,
@@ -285,6 +299,27 @@ def run_single_subject_simulation(
             "human_dominance_strength": human_strength,
             "ai_dominance_strength": ai_strength,
         }
+        if round_observer is not None:
+            step_state.update(
+                W_previous=W_t_h.copy(), M_previous=M_t_h.copy(),
+                W_for_evaluation=w_for_evaluation.copy(), base_noise=base_noise, noise_scale=sigma,
+                counterfactual_extension=final_preference is not None,
+                stop_reason=reason if final_preference is None else None,
+            )
+        if intervention_diagnostics:
+            from .interventions import decompose_valence, valence_perturbations
+
+            off_attention = (False, use_ai_evaluation, use_ai_uncertainty)
+            off_evaluation = (use_ai_attention, False, use_ai_uncertainty)
+            diagnostic = valence_perturbations(
+                W_t_h, W0_h, M_t_h, A_t_ai, M_t_ai, Q_t_ai, config, C,
+                mechanisms, (off_attention, off_evaluation),
+            )
+            cumulative_strength += [diagnostic["attention_l2"], diagnostic["evaluation_l2"]]
+            step_state["intervention_strength"] = {**diagnostic, "cumulative_l2": cumulative_strength.copy()}
+            step_state["valence_decomposition"] = decompose_valence(
+                C, M_t_h, W_t_h, M_t1_h, W_t1_h
+            )
         log_step_state(trajectory_logs, step_state)
 
         ai_logs.append(
@@ -309,6 +344,8 @@ def run_single_subject_simulation(
                 "llm_audit": ai_payload.get("_audit", {}),
             }
         )
+        if round_observer is not None:
+            round_observer(trajectory_logs[-1], ai_logs[-1])
 
         W_t_h = W_t1_h
         M_t_h = M_t1_h
@@ -318,12 +355,15 @@ def run_single_subject_simulation(
         m_history.append(M_t1_h.copy())
         ai_history.append(M_t_ai.copy())
 
-        if decision_flag:
+        if decision_flag and final_preference is None:
             final_reason = reason
             final_round = round_t
-            break
+            final_preference = P_t1_h.copy()
+            if not extend_trajectory:
+                break
 
-    final_choice_idx = int(np.argmax(P_t_h))
+    result_preference = P_t_h if final_preference is None else final_preference
+    final_choice_idx = int(np.argmax(result_preference))
     final_result = {
         "subject_id": subject_id,
         "experiment_mode": experiment_mode,
@@ -333,7 +373,7 @@ def run_single_subject_simulation(
         "final_choice": option_names[final_choice_idx],
         "decision_round": int(final_round),
         "decision_reason": final_reason,
-        "max_preference": float(np.max(P_t_h)),
+        "max_preference": float(np.max(result_preference)),
     }
     return final_result, trajectory_logs, ai_logs
 
