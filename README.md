@@ -4,6 +4,18 @@
 
 ## Research workflow
 
+The research CLI uses the original Decision Field Theory engine. Attention and
+evaluation determine instantaneous valence, and feedback carries preference into
+the next round. The original four modes remain available through the historical
+entry points. See [the experiment protocol](docs/research_extensions.md#experiment-protocols)
+for the pilot and research configurations, model settings, signal reuse and budget controls.
+
+    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json
+    python -m dft_ai_sim.cli budget estimate --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli signals plan --config configs/experiments/examples/mock_capture.json
+    python -m dft_ai_sim.cli signals capture --config configs/experiments/examples/mock_capture.json --execute
+    python -m dft_ai_sim.cli signals validate --bank outputs/signal_banks/mock.jsonl --rounds 3
+
 The historical entry points and four experiment modes remain available. The
 following Python modules provide building blocks for future experiments:
 
@@ -47,7 +59,8 @@ example uses fixed mock signals. The E5 protocols are configured in
 `e5a_parameter_grid.json`, `e5a_single_parameter.json`, `e5b_conflict_tasks.json`,
 `e5c_repeated_sampling.json` and `e5d_crossed_effects.json`.
 
-E6 model slots are in `configs/experiments/e6_cross_llm.example.json`. Set the
+E6 development model slots are in `configs/experiments/e6_cross_llm.example.json`.
+The pilot and research configurations read `configs/models.research.example.json`. Set the
 selected slots to enabled and replace their model IDs and endpoints, then
 select them with `--model`. Store credentials in the matching environment
 variables listed in `.env.example`. The example endpoints are placeholders.

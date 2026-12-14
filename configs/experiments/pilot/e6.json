@@ -1,0 +1,45 @@
+{
+  "experiment": {
+    "id": "e6",
+    "conditions": [
+      "strict_dual_path"
+    ],
+    "protocol": "cross_llm_live"
+  },
+  "data": {
+    "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
+    "mode": "corrected"
+  },
+  "sampling": {
+    "mode": "fixed",
+    "size": 2,
+    "batches": 1
+  },
+  "simulation": {
+    "max_rounds": 3,
+    "random_seed": 42
+  },
+  "scenarios": [
+    "wellbeing_default"
+  ],
+  "provider": {
+    "provider_type": "multi",
+    "models_file": "../../models.research.example.json"
+  },
+  "logging": {
+    "save_trajectory": true
+  },
+  "output": "outputs/pilot/e6",
+  "stage": "pilot",
+  "budget": {
+    "strict": true,
+    "max_global_requests": 150,
+    "max_global_tokens": 250000,
+    "max_requests_per_model": 30,
+    "requests_per_minute": 30
+  },
+  "signals": {
+    "protocol": "fixed_temporal_sequence",
+    "destination": "outputs/signal_banks/pilot.jsonl"
+  }
+}

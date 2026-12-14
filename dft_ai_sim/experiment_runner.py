@@ -14,16 +14,18 @@ import pandas as pd
 
 from .config import SCENARIO_LIBRARY, SimulationConfig
 from .dynamics import build_comparison_matrix
-from .experiment_config import LIVE_TYPES, condition_settings, make_plan
+from .experiment_config import CALIBRATED_CONDITIONS, E1_PAIRED, LIVE_TYPES, condition_settings, make_plan
 from .interventions import InterventionInput, calibrate, initial_perturbations
 from .mapping import (build_initial_attention, build_initial_evaluation, build_initial_preference,
                       build_initial_uncertainty, map_row_to_attribute_profile)
 from .mechanical_baseline import evaluation_metrics, fixed_reference_solution, replay_evaluation
 from .research_data import canonical, digest, preprocess_for_research, random_stream, sample_batches
-from .research_providers import SignalProviderError, create_provider
+from .research_providers import SignalProviderError, create_provider, set_request_context, UnusedSignals
+from .token_budget import BudgetExhausted, RequestLedger, request_lock
 from .output_schema import validate_artifact, validate_manifest
 from .simulation import compute_prior_certainty_score, run_single_subject_simulation
 from .scenarios import conflict_metrics, resolve_scenario
+from .signal_bank import read_bank, require_coverage, task_hash
 
 
 def file_hash(path):
@@ -53,13 +55,18 @@ def atomic_json(path, value):
         temporary.unlink(missing_ok=True)
 
 
-def _calibration_inputs(row, scenario, config, provider, rounds):
+def initial_provider_state(row, scenario, config):
     profile = map_row_to_attribute_profile(row, config=config)
     w0 = build_initial_attention(profile)
     m0 = build_initial_evaluation(profile, scenario)
-    state = {"subject_id": str(row["subject_id"]), "attribute_profile": profile, "W0_h": w0, "W_t_h": w0,
+    return {"subject_id": str(row["subject_id"]), "attribute_profile": profile, "W0_h": w0, "W_t_h": w0,
              "M_t_h": m0, "P_t_h": build_initial_preference(profile, scenario),
              "U_t_h": build_initial_uncertainty(profile, scenario), "ai_history": []}
+
+
+def _calibration_inputs(row, scenario, config, provider, rounds):
+    state = initial_provider_state(row, scenario, config)
+    w0, m0 = state["W0_h"], state["M_t_h"]
     signals = [provider.generate_ai_signals(state, index) for index in range(1, rounds + 1)]
     first = signals[0]
     return (InterventionInput(w0, m0, first["A_t_ai"], first["M_t_ai"], first["Q_t_ai"],
@@ -76,6 +83,12 @@ def _calibrate_rows(rows, scenario, params, provider, settings):
     if settings.get("mode") == "cumulative_valence_l2":
         options["sequences"] = traces
     result = calibrate(cases, params, **options)
+    result.update(original_lambda=params.lambda_h, original_beta=params.beta_0,
+                  calibration_status="matched" if result["matched"] else "unmatched",
+                  calibrated_lambda=result["lambda_h"] if result["matched"] else None,
+                  calibrated_beta=result["beta_0"] if result["matched"] else None,
+                  calibration_target=result["target"], reachable_range=result["estimated_ranges"],
+                  unmatched_reason=result["reason"])
     result["initial_before_mean_l2"] = np.mean([
         [perturbation["attention_l2"], perturbation["evaluation_l2"]]
         for perturbation in (initial_perturbations(case, params) for case in cases)
@@ -84,15 +97,19 @@ def _calibrate_rows(rows, scenario, params, provider, settings):
     result["initial_after_mean_l2"] = np.mean([
         [perturbation["attention_l2"], perturbation["evaluation_l2"]]
         for perturbation in (initial_perturbations(case, matched_params) for case in cases)
-    ], axis=0)
+    ], axis=0) if result["matched"] else None
+    result["initial_attention_strength"], result["initial_evaluation_strength"] = result["initial_before_mean_l2"]
+    result["calibrated_attention_strength"], result["calibrated_evaluation_strength"] = (
+        result["initial_after_mean_l2"] if result["matched"] else (None, None))
     return result
 
 
-def _provider(config, scenario_name, scenario, simulation, allow_live):
+def _provider(config, scenario_name, scenario, simulation, allow_live, ledger=None, replay_records=None):
     spec = dict(config["provider"])
     if spec["provider_type"] == "replay":
         spec["scenario_id"] = scenario_name
-    return create_provider(spec, scenario, simulation, allow_live=allow_live)
+    return create_provider(spec, scenario, simulation, allow_live=allow_live, ledger=ledger, replay_records=replay_records,
+                           state_source="synthetic" if config["data"].get("synthetic") else "questionnaire")
 
 
 def _mechanical(trajectory, simulation):
@@ -121,10 +138,42 @@ def _mechanical(trajectory, simulation):
     return output
 
 
-def run_experiment(config, *, execute=False, allow_live=False, resume=False):
+def run_experiment(config, *, execute=False, allow_live=False, resume=False, _ledger=None):
     plan = make_plan(config)
     if not execute:
         raise PermissionError("Execution requires --execute")
+    if plan.get("requires_live") and not allow_live:
+        raise PermissionError("Live requests require --allow-live")
+    if plan.get("requires_live") and config.get("stage") in {"pilot", "research"}:
+        specs = config["provider"].get("models", {"single": config["provider"]})
+        for spec in specs.values():
+            if spec.get("enabled", True) and spec["provider_type"] in LIVE_TYPES and (
+                    spec["model_id"].startswith("configure-model") or ".invalid" in spec["base_url"]):
+                raise ValueError("Replace placeholder model IDs and endpoints before execution")
+        budget = config.get("budget", {})
+        if not {"max_global_requests", "max_global_tokens"} <= budget.keys():
+            raise ValueError("Live pilot and research execution require global request and token limits")
+    if _ledger is None:
+        root = Path(plan["output_path"])
+        ledger_path = root / "request_usage.jsonl"
+        with request_lock(root / ".request.lock"):
+            if ledger_path.exists() and not resume:
+                raise FileExistsError("Request ledger already exists. Use --resume")
+            return run_experiment(config, execute=True, allow_live=allow_live, resume=resume,
+                                  _ledger=RequestLedger(ledger_path, config.get("budget")))
+    if config.get("stage") == "research" and plan["experiment"] == "e0" and not config["experiment"].get("reference_manifest"):
+        raise ValueError("Historical E0 requires a verified reference manifest")
+    if "random_seeds" in config:
+        children = {}
+        for seed in config["random_seeds"]:
+            child = {k: v for k, v in config.items() if k != "random_seeds"}
+            child["simulation"] = {**config.get("simulation", {}), "random_seed": seed}
+            child["output"] = str(Path(plan["output_path"]) / f"seed_{seed}")
+            children[str(seed)] = run_experiment(child, execute=True, allow_live=allow_live,
+                resume=resume and Path(child["output"]).exists(), _ledger=_ledger)
+            if children[str(seed)].get("stop_reason") == "budget_exhausted":
+                break
+        return _report_children(plan, _ledger, "seeds", children)
     if plan["provider"] == "multi":
         models = {name: {k: v for k, v in spec.items() if k != "enabled"}
                   for name, spec in config["provider"]["models"].items() if spec.get("enabled", True)}
@@ -137,11 +186,11 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
             model_output = Path(config.get("output", "outputs/research")) / digest(name)[:16]
             model_config = {**config, "provider": spec, "output": str(model_output),
                             "experiment": {**config["experiment"], "model_label": name}}
-            results[name] = run_experiment(model_config, execute=True, allow_live=allow_live, resume=resume)
-        return {"models": results, "completed": sum(r["completed"] for r in results.values()),
-                "failed": sum(r["failed"] for r in results.values()),
-                "cancelled": sum(r.get("cancelled", 0) for r in results.values()),
-                "skipped": sum(r["skipped"] for r in results.values())}
+            results[name] = run_experiment(model_config, execute=True, allow_live=allow_live,
+                resume=resume and model_output.exists(), _ledger=_ledger)
+            if results[name].get("stop_reason") == "budget_exhausted":
+                break
+        return _report_children(plan, _ledger, "models", results)
     if plan["provider"] in LIVE_TYPES and not allow_live:
         raise PermissionError("Live requests require --allow-live")
     output = Path(plan["output_path"])
@@ -153,16 +202,24 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
     if reference_path:
         inputs["normalization"] = file_hash(reference_path)
     history_path = config["experiment"].get("reference_manifest")
+    historical_reference = None
     if history_path:
         inputs["historical_reference"] = file_hash(history_path)
-    identity = digest({"configuration": config, "inputs": inputs})
+        historical_reference = json.loads(Path(history_path).read_text(encoding="utf-8"))
+        if config.get("stage") == "research":
+            from .experiment_config import validate_historical_reference
+            validate_historical_reference(historical_reference, config, inputs)
+    scientific_config = {key: value for key, value in config.items() if key != "budget"}
+    identity = digest({"configuration": scientific_config, "inputs": inputs})
     manifest_path = output / "manifest.json"
     if manifest_path.exists():
         previous = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not resume:
             raise FileExistsError("Output already exists. Use --resume for the same configuration")
-        if previous["configuration_hash"] != identity:
+        previous_configuration = {key: value for key, value in previous["configuration"].items() if key != "budget"}
+        if previous["inputs"] != inputs or previous_configuration != scientific_config:
             raise ValueError("Cannot resume with changed configuration or input data")
+        identity = previous["configuration_hash"]
     elif resume:
         raise FileNotFoundError("Cannot resume without a manifest")
     mode = config["data"].get("mode", "corrected")
@@ -208,11 +265,18 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
     batches, sampling_audit = sample_batches(data, mode=sampling.get("mode", "fixed"),
         size=sampling.get("size"), batches=sampling.get("batches", 1), seed=seed,
         strata=sampling.get("strata", "prior_group"))
+    scenario_specs = config.get("scenarios", ["wellbeing_default"])
+    scenarios = dict(resolve_scenario(spec, seed) for spec in scenario_specs)
+    replay_records = None
+    if plan["provider"] == "replay":
+        replay_records = read_bank(config["provider"]["path"])
+        if config.get("stage") in {"pilot", "research"} or config.get("signal_request_strategy") == "shared_reference":
+            subjects = pd.concat(batches)["subject_id"].astype(str).unique()
+            for name, scenario in scenarios.items():
+                require_coverage(replay_records, config["provider"], subjects, name, scenario,
+                                 plan["max_rounds_per_trajectory"])
     output.mkdir(parents=True, exist_ok=True)
     if not manifest_path.exists():
-        historical_reference = None
-        if history_path:
-            historical_reference = json.loads(Path(history_path).read_text(encoding="utf-8"))
         manifest = {"configuration_hash": identity, "configuration": config,
                     "inputs": inputs, "plan": plan, "data_audit": data_audit,
                     "historical_reference": historical_reference,
@@ -220,18 +284,20 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                     "numpy": np.__version__, "pandas": pd.__version__}
         validate_manifest(manifest)
         atomic_json(manifest_path, manifest)
+    atomic_json(output / "resolved_configuration.json", config)
+    atomic_json(output / "data_audit.json", data_audit)
+    atomic_json(output / "sampling_audit.json", sampling_audit)
     completed, failed, skipped, cancelled = 0, 0, 0, 0
     sim_defaults = config.get("simulation", {})
-    scenario_specs = config.get("scenarios", ["wellbeing_default"])
-    scenarios = dict(resolve_scenario(spec, seed) for spec in scenario_specs)
     for scenario_name in plan["scenarios"]:
         scenario = scenarios[scenario_name]
+        scenario_hash = task_hash(scenario)
         selected = pd.concat(batches).drop_duplicates(subset=["subject_id"])
         profile_config = replace(SimulationConfig(), **config.get("simulation", {}))
         profiles = [map_row_to_attribute_profile(row, config=profile_config) for _, row in selected.iterrows()]
         weights = np.asarray([build_initial_attention(profile) for profile in profiles])
         atomic_json(output / "scenarios" / (digest(scenario_name) + ".json"),
-                    {"scenario_id": scenario_name, "definition": scenario,
+                    {"scenario_id": scenario_name, "random_seed": seed, "definition": scenario,
                      "conflict_metrics": conflict_metrics(scenario, weights)})
         for batch_index, batch in enumerate(batches):
             for replicate in range(plan["replicates"]):
@@ -252,10 +318,14 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                     cohort_error = None
                     if calibration_config.get("enabled") and calibration_config.get("scope", "per_subject") == "cohort":
                         try:
-                            provider = _provider({**config, "provider": provider_spec}, scenario_name, scenario, base, allow_live)
+                            provider = _provider({**config, "provider": provider_spec}, scenario_name, scenario, base,
+                                                 allow_live, _ledger, replay_records)
                             cohort_result = _calibrate_rows(
                                 (row for _, row in batch.iterrows()), scenario, base, provider, calibration_config)
-                        except Exception as exc:
+                        except SignalProviderError as exc:
+                            cohort_result = {"matched": False, "calibration_status": "unmatched",
+                                             "reason": exc.provider_error_type}
+                        except (ValueError, KeyError, OSError) as exc:
                             cohort_error = exc
                     for _, row in batch.iterrows():
                         calibration_result = cohort_result
@@ -263,16 +333,26 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                         provider = None
                         if setup_error is None:
                             try:
-                                provider = _provider({**config, "provider": provider_spec}, scenario_name, scenario, base, allow_live)
-                                if calibration_config.get("enabled") and cohort_result is None:
-                                    calibration_result = _calibrate_rows([row], scenario, base, provider, calibration_config)
+                                provider = _provider({**config, "provider": provider_spec}, scenario_name, scenario, base,
+                                                     allow_live, _ledger, replay_records)
                             except Exception as exc:
                                 setup_error = exc
+                        if provider is not None and calibration_config.get("enabled") and cohort_result is None:
+                            try:
+                                calibration_result = _calibrate_rows([row], scenario, base, provider, calibration_config)
+                            except SignalProviderError as exc:
+                                calibration_result = {"matched": False, "calibration_status": "unmatched",
+                                                      "reason": exc.provider_error_type}
                         for condition in plan["conditions"]:
                             job = {"subject_id": str(row["subject_id"]), "scenario_id": scenario_name,
                                    "model_label": config["experiment"].get("model_label"),
+                                   "model_id": provider_spec.get("model_id") or provider_spec.get("expected_model_id"),
+                                   "conflict_level": scenario.get("conflict_level", "custom"),
+                                   "task_hash": scenario_hash,
+                                   "prior_group": str(row["prior_group"]),
+                                   "calibration_target": calibration_config.get("target"),
                                    "sampling_batch": batch_index, "replicate_id": replicate, "condition": condition,
-                                   "parameters": parameters, "signal_trace_id": "pending"}
+                                   "parameters": parameters, "signal_trace_id": "pending", "random_seed": seed}
                             provider_kind = provider_spec["provider_type"]
                             shared_schedule = provider_kind in {"mock", "replay"}
                             job["pair_basis"] = (
@@ -315,11 +395,15 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                               fixed_initial_feedback=condition == "strict_dual_path_feedback_fixed",
                                               noise_scale=base.noise_scale if condition_noise_scale is None
                                               else condition_noise_scale)
-                            if calibration_result and calibration_result["matched"]:
+                            use_calibration = condition in CALIBRATED_CONDITIONS or (
+                                not set(config["experiment"].get("conditions", [])) & set(E1_PAIRED[1:])
+                                and condition != "human_only")
+                            if use_calibration and calibration_result and calibration_result["matched"]:
                                 current = replace(current, lambda_h=calibration_result["lambda_h"],
                                                   beta_0=calibration_result["beta_0"])
-                            if calibration_result and not calibration_result["matched"]:
-                                artifact = {"job": job, "status": "calibration_unmatched",
+                            if use_calibration and calibration_result and not calibration_result["matched"]:
+                                artifact = {"job": job, "configuration_hash": identity,
+                                            "status": "calibration_unmatched",
                                             "calibration": calibration_result}
                                 validate_artifact(artifact)
                                 atomic_json(path, artifact)
@@ -329,8 +413,10 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                 return random_stream(seed, "process_noise", job["subject_id"], scenario_name,
                                                      batch_index, replicate, round_t).normal(size=size)
                             try:
+                                skip_signals = config.get("signal_request_strategy") == "required_signals_only" and not (a or e or u)
+                                set_request_context(provider, {**job, "experiment": plan["experiment"]})
                                 result, trajectory, signals = run_single_subject_simulation(
-                                    row, scenario, current, output, provider,
+                                    row, scenario, current, output, UnusedSignals(scenario) if skip_signals else provider,
                                     paired_noise=None if plan["experiment"] == "e0" else noise,
                                     round_observer=lambda state, signal: None, validate_state=True,
                                     cancel_check=lambda: Path(current.stop_signal_file).exists(),
@@ -392,11 +478,26 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                     "uncertainty": current.uncertainty_mode, "process_noise_scale": current.noise_scale,
                                 }
                                 artifact["realized_trace_hash"] = realized_trace
+                                artifact["ai_reference_available"] = not skip_signals
+                                artifact["signal_protocol"] = {
+                                    "mode": "not_requested" if skip_signals else provider_kind,
+                                    "context_mode": provider_spec.get("context_mode", "task_only")
+                                        if provider_kind in LIVE_TYPES else provider_kind,
+                                    "state_source": "synthetic" if config["data"].get("synthetic") else "questionnaire",
+                                    "dynamic_feedback": (provider_kind in LIVE_TYPES and
+                                        provider_spec.get("context_mode", "task_only") != "task_only" and not skip_signals)}
+                                artifact["applied_parameters"] = {"lambda_h": current.lambda_h, "beta_0": current.beta_0}
                                 if config.get("logging", {}).get("save_trajectory", True):
                                     artifact["trajectory"], artifact["signals"] = trajectory, signals
                                 validate_artifact(artifact)
                                 atomic_json(path, artifact)
                                 completed += 1
+                            except BudgetExhausted as exc:
+                                atomic_json(path, {"job": job, "configuration_hash": identity,
+                                    "status": "budget_exhausted", "stop_reason": "budget_exhausted",
+                                    "budget_reason": str(exc)})
+                                return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
+                                                   stop_reason="budget_exhausted")
                             except Exception as exc:
                                 provider_details = {}
                                 if isinstance(exc, SignalProviderError):
@@ -408,5 +509,22 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False):
                                 validate_artifact(failure_artifact)
                                 atomic_json(path, failure_artifact)
                                 failed += 1
+    return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled)
+
+
+def _report_children(plan, ledger, name, children):
+    result = {key: sum(child.get(key, 0) for child in children.values())
+              for key in ("completed", "failed", "skipped", "cancelled")}
+    stopped = any(child.get("stop_reason") == "budget_exhausted" for child in children.values())
+    return {name: children, **_report_run(Path(plan["output_path"]), plan, ledger, **result,
+            stop_reason="budget_exhausted" if stopped else None)}
+
+
+def _report_run(output, plan, ledger, completed, failed, skipped, cancelled, stop_reason=None):
+    checkpoint = {"completed_trajectories": completed + skipped,
+                  "pending_trajectories": plan["estimated_trajectories"] - completed - skipped - failed,
+                  "stop_reason": stop_reason}
+    atomic_json(output / "checkpoint.json", checkpoint)
+    ledger.write_reports(output, plan["token_budget"], **checkpoint)
     return {"completed": completed, "failed": failed, "skipped": skipped, "cancelled": cancelled,
-            "output": str(output)}
+            "output": str(output), "stop_reason": stop_reason}

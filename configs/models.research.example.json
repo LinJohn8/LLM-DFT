@@ -1,0 +1,84 @@
+{
+  "models": {
+    "model_01": {
+      "enabled": true,
+      "provider_type": "openai_compatible",
+      "model_id": "configure-model-01",
+      "base_url": "https://api.example.invalid/v1",
+      "api_key_env": "LLM_MODEL_01_API_KEY",
+      "context_mode": "task_only",
+      "generation_mode": "unified_call",
+      "timeout": 60,
+      "max_retries": 1,
+      "max_tokens": 256,
+      "temperature": 0.2,
+      "capabilities": {
+        "response_format": true
+      }
+    },
+    "model_02": {
+      "enabled": true,
+      "provider_type": "openai_compatible",
+      "model_id": "configure-model-02",
+      "base_url": "https://api.example.invalid/v1",
+      "api_key_env": "LLM_MODEL_02_API_KEY",
+      "context_mode": "task_only",
+      "generation_mode": "unified_call",
+      "timeout": 60,
+      "max_retries": 1,
+      "max_tokens": 256,
+      "temperature": 0.2,
+      "capabilities": {
+        "response_format": true
+      }
+    },
+    "model_03": {
+      "enabled": true,
+      "provider_type": "openai_compatible",
+      "model_id": "configure-model-03",
+      "base_url": "https://api.example.invalid/v1",
+      "api_key_env": "LLM_MODEL_03_API_KEY",
+      "context_mode": "task_only",
+      "generation_mode": "unified_call",
+      "timeout": 60,
+      "max_retries": 1,
+      "max_tokens": 256,
+      "temperature": 0.2,
+      "capabilities": {
+        "response_format": true
+      }
+    },
+    "model_04": {
+      "enabled": true,
+      "provider_type": "openai_compatible",
+      "model_id": "configure-model-04",
+      "base_url": "https://api.example.invalid/v1",
+      "api_key_env": "LLM_MODEL_04_API_KEY",
+      "context_mode": "task_only",
+      "generation_mode": "unified_call",
+      "timeout": 60,
+      "max_retries": 1,
+      "max_tokens": 256,
+      "temperature": 0.2,
+      "capabilities": {
+        "response_format": true
+      }
+    },
+    "model_05": {
+      "enabled": true,
+      "provider_type": "openai_compatible",
+      "model_id": "configure-model-05",
+      "base_url": "https://api.example.invalid/v1",
+      "api_key_env": "LLM_MODEL_05_API_KEY",
+      "context_mode": "task_only",
+      "generation_mode": "unified_call",
+      "timeout": 60,
+      "max_retries": 1,
+      "max_tokens": 256,
+      "temperature": 0.2,
+      "capabilities": {
+        "response_format": true
+      }
+    }
+  }
+}

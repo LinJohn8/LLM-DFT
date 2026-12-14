@@ -115,7 +115,88 @@ single-parameter sensitivity configuration. Other bounded numeric
 values; joint grids are explicit and never expand automatically to every
 supported parameter.
 
-The generic live adapter and exact endpoint/provider combinations have only
-been exercised with a mock client. They require offline provider-specific
-integration testing before paid or production use. Historical provider
-selection through `main.py` retains its original fallback behavior.
+## Experiment protocols
+
+Root experiment JSON files are development examples. `pilot/` plans two
+subjects and three rounds. `research/` plans 100 subjects, 200 rounds,
+three seeds, two sample batches and two replicates. Task matrix seeds
+are fixed across the process-noise seeds in these research examples.
+
+| Package | Protocol |
+| --- | --- |
+| E0 | Original four groups and a matching historical reference |
+| E1 | Human only and paired calibrated and uncalibrated single paths |
+| E2 | Strict 2×2, eight factorial cells and fixed A/M confidence sensitivity |
+| E3 | Analytic, fixed-reference, temporal replay and full DFT evaluation |
+| E4 | Dynamic, frozen and uniform evaluation coupling, feedback and noise contrasts |
+| E5 | Independently checked task conflict categories and paired parameter grids |
+| E6 | Five-model Replay and separate model-specific Live designs |
+
+Research E0 requires a reference with `data_sha256`, `replay_sha256`,
+`preprocessing`, `scenarios`, `simulation`, `sampling`, `signal_source_id`,
+`signal_trace_id` and `results`, plus the matching experiment configuration.
+Use original task matrices, stopping settings, seed and Replay trace. The
+proposed E0 plan reports missing history. Historical CLI behavior remains
+available through `main.py`.
+
+    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json
+    python -m dft_ai_sim.cli config validate --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli budget estimate --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/pilot/e6.json --model model_01 --execute --allow-live
+
+Configure `configs/models.research.example.json` and set its key environment
+variables. Replace the placeholder model IDs and endpoints before executing.
+Use capability flags to omit unsupported request options. Request settings and
+omissions appear in the audit. Temperature and artificial signal noise can
+be adjusted independently. Research adapters are implemented and exercised
+offline with mock clients. Real endpoint compatibility is pending.
+
+Live `task_only` uses neutral state. `synthetic_closed_loop` sends the current
+simulated state from data marked `data.synthetic`. `local_closed_loop` requires
+`allow_local_state: true` and a literal loopback IP. The client disables
+environment proxies and redirects for this mode. The local backend and its
+logging must stay within the permitted data boundary. Subject identifiers
+are omitted from the model prompt.
+
+    python -m dft_ai_sim.cli signals plan --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli signals capture --config configs/experiments/pilot/e6.json --execute --allow-live
+    python -m dft_ai_sim.cli signals export --output outputs/pilot/e6 --destination outputs/signal_banks/pilot-export.jsonl --condition strict_dual_path
+    python -m dft_ai_sim.cli signals inspect --bank outputs/signal_banks/pilot-export.jsonl
+
+Capture supports `constant_reference`, `fixed_temporal_sequence` and
+`recorded_live_trace`. Predetermined sequences use fixed initial states or
+neutral task-only prompts. Recorded traces identify their source condition,
+decision round and extensions. Export saves the provider signal before
+artificial noise, scaling and confidence overrides. Using a recorded trace
+in another condition is a controlled-input comparison. Configure paths and
+source/trace IDs per model in `configs/models.replay.example.json`. Optional
+`expected_model_id` verifies model identity. Research Replay checks sampled
+subjects and tasks through the full comparison horizon. For random samples,
+capture the full eligible pool before running Replay.
+
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/research/e6_replay.json --execute
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/research/e6.json --model model_01 --execute --allow-live
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/research/e6.json --model model_01 --execute --allow-live --resume
+    python -m dft_ai_sim.cli analyze --output outputs/research/e6_protocol
+    python -m dft_ai_sim.cli plot --output outputs/research/e6_protocol
+
+Configure request and token limits before using Live. The default per-round
+estimates are 800 input and 200 output for unified calls, and 2200 input and
+300 output across three split calls. Adjust these assumptions using Pilot
+measurements. Request budgets reserve each attempt before dispatch, with SDK
+retries disabled. Strict mode requires an output cap and stops before further
+dispatch when usage is unknown. Token reservations use conservative prompt
+size assumptions. The estimated maximum can differ from provider usage.
+Completed requests and their usage are cached for resume. Stop status and
+counts appear in `checkpoint.json` and `budget_actual.json`.
+
+`legacy_all_signals` requests every round. `required_signals_only` skips
+requests when all AI mechanisms are off in eligible experiments and marks
+reference metrics unavailable. `shared_reference` requires Replay.
+`threshold_reached` records an event, `max_rounds_reached` is administrative
+censoring and `budget_exhausted` and `provider_failure` are operational stops.
+
+Frozen interaction uses its own evaluation control to account for natural
+attention drift. Factorial effects use the eight factorial cells. Interpret
+algebraic contributions within the specified condition and weights. Plot
+exports include CSV, PNG, SVG and PDF. `plots/strata.csv` identifies partitions.

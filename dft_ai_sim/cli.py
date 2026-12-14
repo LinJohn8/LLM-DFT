@@ -13,18 +13,40 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     experiments = commands.add_parser("experiments").add_subparsers(dest="action", required=True)
     experiments.add_parser("list")
+    batch = experiments.add_parser("batch-plan")
+    batch.add_argument("--manifest", required=True)
+    batch.add_argument("--package", action="append", choices=PACKAGES)
     for action in ("plan", "run"):
         child = experiments.add_parser(action)
         child.add_argument("--config", required=True)
+        child.add_argument("--model", action="append")
+        child.add_argument("--scenario", action="append")
+        child.add_argument("--condition", action="append")
+        child.add_argument("--subject", action="append")
         if action == "run":
             child.add_argument("--execute", action="store_true")
             child.add_argument("--allow-live", action="store_true")
             child.add_argument("--resume", action="store_true")
             child.add_argument("--output")
-            child.add_argument("--model", action="append")
-            child.add_argument("--scenario", action="append")
-            child.add_argument("--condition", action="append")
-            child.add_argument("--subject", action="append")
+    budget = commands.add_parser("budget").add_subparsers(dest="action", required=True)
+    estimate = budget.add_parser("estimate")
+    estimate.add_argument("--config", required=True)
+    estimate.add_argument("--capture", action="store_true")
+    signals = commands.add_parser("signals").add_subparsers(dest="action", required=True)
+    for action in ("plan", "capture"):
+        child = signals.add_parser(action)
+        child.add_argument("--config", required=True)
+        if action == "capture":
+            for flag in ("execute", "allow-live", "resume"):
+                child.add_argument("--" + flag, action="store_true")
+    for action in ("validate", "inspect"):
+        child = signals.add_parser(action)
+        child.add_argument("--bank", required=True)
+        child.add_argument("--rounds", type=int)
+    export = signals.add_parser("export")
+    export.add_argument("--output", required=True)
+    export.add_argument("--destination", required=True)
+    export.add_argument("--condition")
     config_parser = commands.add_parser("config").add_subparsers(dest="action", required=True)
     validate = config_parser.add_parser("validate")
     validate.add_argument("--config", required=True)
@@ -35,6 +57,35 @@ def main(argv=None):
     try:
         if args.command == "experiments" and args.action == "list":
             result = PACKAGES
+        elif args.command == "experiments" and args.action == "batch-plan":
+            from pathlib import Path
+            path = Path(args.manifest)
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            result = {name: make_plan(item) for name, location in entries.items()
+                      if (item := load_config(path.parent / location))["experiment"]["id"] in (args.package or PACKAGES)}
+        elif args.command == "budget":
+            config = load_config(args.config)
+            if args.capture:
+                from .signal_bank import signal_plan
+                plan = signal_plan(config)
+                result = plan.get("capture_budget", plan["token_budget"])
+            else:
+                result = make_plan(config)["token_budget"]
+        elif args.command == "signals":
+            from .signal_bank import capture, export_bank, inspect_bank, signal_plan
+            if args.action == "export":
+                result = export_bank(args.output, args.destination, source_condition=args.condition)
+            elif args.action in {"validate", "inspect"}:
+                result = inspect_bank(args.bank)
+                gaps = any(row["missing_rounds"] or (args.rounds and row["last_round"] < args.rounds)
+                           for row in result["coverage"])
+                if args.action == "validate" and gaps:
+                    raise ValueError("Signal Bank has missing rounds or is shorter than the requested horizon")
+            elif args.action == "plan":
+                result = signal_plan(load_config(args.config))
+            else:
+                result = capture(load_config(args.config), execute=args.execute,
+                                 allow_live=args.allow_live, resume=args.resume)
         elif args.command == "config":
             config = load_config(args.config)
             if config["provider"]["provider_type"] == "multi" and not any(
@@ -82,7 +133,7 @@ def main(argv=None):
             from .research_plots import plot_experiment
             result = plot_experiment(args.output)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        if isinstance(result, dict) and result.get("failed", 0):
+        if isinstance(result, dict) and (result.get("failed", 0) or result.get("stop_reason") in {"budget_exhausted", "provider_failure"}):
             return 1
         return 0
     except (ValueError, KeyError, OSError, PermissionError) as exc:

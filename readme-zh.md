@@ -1,5 +1,21 @@
 # LLM_DFT: 人-AI 协同决策仿真项目
 
+## 研究实验
+
+研究 CLI 复用原始 DFT。注意权重和方案评价决定即时效价，反馈矩阵把偏好带入下一轮。历史四组实验仍可使用原入口。E0—E6 的条件、五模型配置、信号复用、预算和分析见[研究协议](docs/research_extensions.md#experiment-protocols)。
+
+    python -m dft_ai_sim.cli experiments list
+    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json
+    python -m dft_ai_sim.cli config validate --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli budget estimate --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli signals capture --config configs/experiments/examples/mock_capture.json --execute
+    python -m dft_ai_sim.cli signals validate --bank outputs/signal_banks/mock.jsonl --rounds 3
+    python -m unittest discover -s tests -v
+
+在 `configs/models.research.example.json` 填写模型 ID、端点和推理参数，通过环境变量注入 API Key。联网验证使用 Pilot，执行需要 `--execute` 和 `--allow-live`。`task_only` 使用中性状态，`synthetic_closed_loop` 使用合成个体的当前状态，`local_closed_loop` 需要显式授权和回环端点。Replay 复用指定信号库，Rule-based 和 Mock 均可离线运行。
+
+使用 `--resume` 续跑同一配置，允许更新预算。`budget_exhausted` 表示预算停止，`provider_failure` 表示请求或信号校验失败，`max_rounds_reached` 表示达到观测上限而右删失。历史 E0 仍需原始配置、任务、随机种子、信号和参考结果。厂商兼容性需真实 Pilot 验证。
+
 [English README](README.md)
 
 本项目实现完整可运行流程：

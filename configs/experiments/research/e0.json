@@ -1,0 +1,53 @@
+{
+  "experiment": {
+    "id": "e0",
+    "protocol": "historical_reference_pending"
+  },
+  "data": {
+    "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
+    "mode": "legacy"
+  },
+  "sampling": {
+    "mode": "random",
+    "size": 100,
+    "batches": 2
+  },
+  "simulation": {
+    "max_rounds": 200,
+    "random_seed": 42
+  },
+  "scenarios": [
+    {
+      "id": "tradeoff_low_closeness_low_1",
+      "attribute_tradeoff": "low",
+      "utility_closeness": "low",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_high_closeness_high_1",
+      "attribute_tradeoff": "high",
+      "utility_closeness": "high",
+      "generation_seed": 420
+    }
+  ],
+  "provider": {
+    "provider_type": "rule"
+  },
+  "logging": {
+    "save_trajectory": true,
+    "counterfactual_extension": true
+  },
+  "output": "outputs/research/e0_protocol",
+  "stage": "research",
+  "random_seeds": [
+    42,
+    73,
+    109
+  ],
+  "replicates": 2,
+  "analysis": {
+    "bootstrap_samples": 1000,
+    "comparison_round": 25,
+    "include_extensions": true
+  }
+}

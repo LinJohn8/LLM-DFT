@@ -7,6 +7,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import json
+from .mechanism_analysis import STRATA
+from .research_data import digest
 
 COLORS = {"human_only": "#777777", "attention_only": "#4E79A7", "evaluation_only": "#F28E2B",
           "strict_dual_path": "#59A14F", "full_ai": "#B07AA1", "additional": "#76B7B2",
@@ -60,6 +62,23 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
     plot_dir = root / "plots"
     plot_dir.mkdir(parents=True, exist_ok=True)
     generated, unavailable = [], []
+    index = []
+
+    def dimensions(job):
+        return {**{key: job.get(key) for key in STRATA},
+                "parameters": json.dumps(job["parameters"], sort_keys=True)}
+
+    def stratified_save(name, frame, builder, *, within=()):
+        if frame.empty:
+            save(name, frame, builder)
+            return
+        keys = [key for key in STRATA if key in frame and key not in within]
+        groups = list(frame.groupby(keys, sort=False, dropna=False)) if keys else [((), frame)]
+        for values, group in groups:
+            stratum = {key: None if pd.isna(value) else value for key, value in zip(keys, values)}
+            basename = f"{name}_{digest(stratum)[:12]}" if len(groups) > 1 else name
+            index.append({"plot": basename, "stratum": stratum})
+            save(basename, group, builder)
 
     def save(name, frame, builder):
         if frame.empty:
@@ -87,9 +106,9 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
                     continue
                 arr = np.asarray(value, dtype=float)
                 job = artifact["job"]
-                rows.append({"round": step["round_t"], "condition": job["condition"],
+                rows.append({**dimensions(job), "round": step["round_t"], "condition": job["condition"],
                              "subject_id": job["subject_id"], "value": float(np.linalg.norm(arr))})
-        return pd.DataFrame(rows, columns=["round", "condition", "subject_id", "value"])
+        return pd.DataFrame(rows, columns=[*STRATA, "round", "condition", "subject_id", "value"])
 
     def line_builder(ylabel):
         def build(ax, frame):
@@ -105,18 +124,54 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
     for field, name in (("W_t_h", "attention"), ("M_t_h", "evaluation"),
                         ("U_t_h", "uncertainty"), ("S_t_h", "feedback"),
                         ("V_t_h", "valence"), ("P_t_h", "preference")):
-        save(name, trace_frame(field), line_builder(f"{field} Frobenius norm"))
+        stratified_save(name, trace_frame(field), line_builder(f"{field} Frobenius norm"))
+        component_rows = []
+        for artifact in records:
+            job = artifact["job"]
+            for step in artifact["trajectory"]:
+                if step.get("counterfactual_extension"):
+                    continue
+                tensor = np.asarray(step[field])
+                for coordinate, value in np.ndenumerate(tensor):
+                    if field == "W_t_h":
+                        component = step["attribute_names"][coordinate[0]]
+                    elif field in {"M_t_h", "U_t_h"}:
+                        component = f"{step['option_names'][coordinate[0]]} / {step['attribute_names'][coordinate[1]]}"
+                    elif field == "S_t_h":
+                        component = f"{step['option_names'][coordinate[0]]} / {step['option_names'][coordinate[1]]}"
+                    else:
+                        component = step["option_names"][coordinate[0]]
+                    component_rows.append({**dimensions(job), "condition": job["condition"], "round": step["round_t"],
+                        "subject_id": job["subject_id"], "component": component, "value": float(value)})
+        frame = pd.DataFrame(component_rows)
+        if not frame.empty:
+            frame["condition"] = frame["condition"] + " / " + frame["component"]
+        stratified_save(name + "_components", frame, line_builder(field))
     coupling_data = trace_frame("M_t_h")
     coupling_data = coupling_data[coupling_data["condition"].isin(
         {"original_full_ai", "strict_dual_path", "decoupled_dual_path", "uniform_dual_path"})]
-    save("coupling_comparison", coupling_data, line_builder("Evaluation norm by coupling condition"))
+    stratified_save("coupling_comparison", coupling_data, line_builder("Evaluation norm by coupling condition"))
     margins = []
     for artifact in records:
         for step in artifact["trajectory"]:
             preferences = np.sort(np.asarray(step["P_t_h"], dtype=float))
-            margins.append({"round": step["round_t"], "condition": artifact["job"]["condition"],
+            margins.append({**dimensions(artifact["job"]), "round": step["round_t"], "condition": artifact["job"]["condition"],
                             "value": float(preferences[-1] - preferences[-2])})
-    save("preference_margin", pd.DataFrame(margins), line_builder("Preference margin"))
+    stratified_save("preference_margin", pd.DataFrame(margins), line_builder("Preference margin"))
+    uncertainty_rows, stability_rows = [], []
+    for artifact in records:
+        job = artifact["job"]
+        for step in artifact["trajectory"]:
+            if step.get("counterfactual_extension"):
+                continue
+            base = {**dimensions(job), "round": step["round_t"], "subject_id": job["subject_id"]}
+            uncertainty_rows.extend({**base, "condition": job["condition"] + " / " + component,
+                                     "value": float(np.mean(values))} for component, values in
+                                    {**step.get("uncertainty_components", {}), "mean_U": step["U_t_h"]}.items())
+            if "feedback_spectral_radius" in step:
+                stability_rows.append({**base, "condition": job["condition"], "value": step["feedback_spectral_radius"]})
+    stratified_save("uncertainty_terms", pd.DataFrame(uncertainty_rows), line_builder("Mean weighted term"))
+    stratified_save("feedback_spectral_radius", pd.DataFrame(stability_rows), line_builder("Spectral radius"))
     intervention_rows = []
     for artifact in records:
         for step in artifact["trajectory"]:
@@ -124,19 +179,19 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
             if not diagnostic:
                 continue
             for pathway in ("attention", "evaluation"):
-                intervention_rows.append({"round": step["round_t"],
+                intervention_rows.append({**dimensions(artifact["job"]), "round": step["round_t"],
                     "condition": artifact["job"]["condition"] + "." + pathway,
                     "value": diagnostic[f"{pathway}_l2"],
                     "cumulative": float(diagnostic["cumulative_l2"][0 if pathway == "attention" else 1])})
-    save("intervention_strength", pd.DataFrame(intervention_rows),
+    stratified_save("intervention_strength", pd.DataFrame(intervention_rows),
          line_builder("Deterministic valence perturbation L2"))
 
     matrices = []
     for artifact in records:
         final = artifact["trajectory"][-1]
-        matrices.append({"condition": artifact["job"]["condition"], "round": final["round_t"],
+        matrices.append({**dimensions(artifact["job"]), "condition": artifact["job"]["condition"], "round": final["round_t"],
                          "evaluation": np.asarray(final["M_t_h"], dtype=float).tolist()})
-    matrix_data = pd.DataFrame([{"condition": r["condition"], "round": r["round"],
+    matrix_data = pd.DataFrame([{**{key: r[key] for key in STRATA}, "condition": r["condition"], "round": r["round"],
                                  "row": i, "column": j, "value": value}
                                 for r in matrices for i, row in enumerate(r["evaluation"])
                                 for j, value in enumerate(row)])
@@ -148,12 +203,13 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.figure.colorbar(image, ax=ax)
     if len(matrix_data):
         for condition, group in matrix_data.groupby("condition", sort=True):
-            save("evaluation_heatmap_" + str(condition), group, heatmap)
+            stratified_save("evaluation_heatmap_" + str(condition), group, heatmap)
 
     calibration = []
     mechanical = []
     parameter_rows = []
-    failures = results[results["status"] != "success"].groupby(["condition", "status"]).size()
+    failures = results[results["status"] != "success"].groupby(
+        [key for key in STRATA if key in results] + ["condition", "status"], dropna=False).size()
     failure_frame = failures.rename("count").reset_index() if len(failures) else pd.DataFrame()
     conflict_rows = []
     model_rows = []
@@ -164,28 +220,31 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         if diagnostic and "initial_before_mean_l2" in diagnostic:
             for phase in ("before", "after"):
                 pair = diagnostic[f"initial_{phase}_mean_l2"]
-                calibration.append({"condition": job["condition"], "target": diagnostic["target"],
+                if pair is None:
+                    continue
+                calibration.append({**dimensions(job), "condition": job["condition"], "target": diagnostic["target"],
                                     "phase": phase, "attention": pair[0], "evaluation": pair[1]})
         for item in artifact.get("mechanical") or []:
             for key in ("b0", "b1", "b2", "b3"):
                 if f"metrics_{key}" in item:
-                    mechanical.append({"round": item["round_t"], "baseline": key,
+                    mechanical.append({**dimensions(job), "condition": job["condition"], "round": item["round_t"], "baseline": key,
                                        "value": item[f"metrics_{key}"]["frobenius_distance"]})
         params = job.get("parameters", {})
         if "lambda_h" in params and "beta_0" in params:
-            parameter_rows.append({**params, "condition": job["condition"],
-                                   "scenario_id": job["scenario_id"], "value": row.get("preference_margin")})
-        model_rows.append({"model": job.get("model_label") or job.get("model_id", job.get("signal_trace_id")),
+            parameter_rows.append({**dimensions(job), **params, "condition": job["condition"],
+                                   "subject_id": job["subject_id"], "value": row.get("preference_margin"),
+                                   "observed_rounds": row.get("observed_rounds")})
+        model_rows.append({**dimensions(job), "model": row.get("model_label") or row.get("model_id") or "offline",
                            "status": artifact["status"], "condition": job["condition"]})
-        for signal in artifact.get("signals", []):
+        for signal in artifact.get("signals", []) if artifact.get("ai_reference_available", True) else []:
             attention = np.asarray(signal["A_t_ai"], dtype=float)
             positive = attention[attention > 0]
             audit = signal.get("llm_audit", {})
             requests = audit.get("requests", [])
-            signal_quality.append({"round": signal["round_t"], "condition": job["condition"],
+            signal_quality.append({**dimensions(job), "round": signal["round_t"], "condition": job["condition"],
                 "confidence": signal["Q_t_ai"], "attention_entropy": -float(np.sum(positive * np.log(positive))),
                 "request_count": len(requests), "latency_seconds": sum(
-                    request.get("latency_seconds", 0) for request in requests),
+                    request.get("request_latency", request.get("latency_seconds", 0)) for request in requests),
                 "fallback_used": bool(signal.get("fallback_used", False))})
     def calibration_plot(ax, frame):
         for phase, group in frame.groupby("phase"):
@@ -193,7 +252,7 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.set_xlabel("Attention perturbation L2")
         ax.set_ylabel("Evaluation perturbation L2")
         ax.legend()
-    save("calibration", pd.DataFrame(calibration), calibration_plot)
+    stratified_save("calibration", pd.DataFrame(calibration), calibration_plot)
     reachable_path = root / "analysis" / "calibration_reachable_ranges.csv"
     reachable = pd.read_csv(reachable_path) if reachable_path.exists() else pd.DataFrame()
     def reachability_plot(ax, frame):
@@ -204,7 +263,7 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.set_ylabel("Reachable L2 strength")
         ax.set_xlabel("Calibration case")
         ax.legend()
-    save("calibration_reachable_ranges", reachable, reachability_plot)
+    stratified_save("calibration_reachable_ranges", reachable, reachability_plot)
     def mechanical_plot(ax, frame):
         for label, group in frame.groupby("baseline", sort=True):
             means = group.groupby("round")["value"].mean()
@@ -212,13 +271,13 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.set_xlabel("Round")
         ax.set_ylabel("Frobenius distance from round-specific AI evaluation")
         ax.legend()
-    save("mechanical_baselines", pd.DataFrame(mechanical), mechanical_plot)
+    stratified_save("mechanical_baselines", pd.DataFrame(mechanical), mechanical_plot)
     decomposition_path = root / "analysis" / "valence_decomposition.csv"
     decomposition = pd.read_csv(decomposition_path) if decomposition_path.exists() else pd.DataFrame()
-    save("valence_decomposition", decomposition, lambda ax, f: [
-        ax.plot(group["round_t"], group["valence_l2"], label=component,
+    stratified_save("valence_decomposition", decomposition, lambda ax, f: [
+        ax.scatter(group["round_t"], group["signed_valence"], label=component,
                 color=COLORS.get(component, COLORS["additional"]))
-        for component, group in f[~f["counterfactual_extension"]].groupby("component")])
+        for component, group in f[~f["counterfactual_extension"]].groupby(["condition", "option", "component"])])
     interaction_summary_path = root / "analysis" / "interaction_summary.json"
     interaction_summary = _read_json_rows(interaction_summary_path) if interaction_summary_path.exists() else pd.DataFrame()
     save("interaction_effects", interaction_summary, lambda ax, f: ax.errorbar(
@@ -226,6 +285,18 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         yerr=[f["mean"] - f["bootstrap_ci"].map(lambda x: x[0]),
               f["bootstrap_ci"].map(lambda x: x[1]) - f["mean"]], fmt="o",
         color=COLORS["additional"]))
+    contrasts_path = root / "analysis" / "mechanism_contrasts.json"
+    if contrasts_path.exists():
+        contrasts = _read_json_rows(contrasts_path)
+        if not contrasts.empty:
+            def effects_plot(ax, frame):
+                order = np.arange(len(frame))
+                ax.errorbar(order, frame["mean"], yerr=np.maximum(0, [
+                    frame["mean"] - frame["bootstrap_ci"].map(lambda x: x[0]),
+                    frame["bootstrap_ci"].map(lambda x: x[1]) - frame["mean"]]), fmt="o", color=COLORS["additional"])
+                ax.axhline(0, color=COLORS["human_only"])
+                ax.set_xticks(order, frame["contrast"] + " / " + frame["metric"], rotation=90)
+            stratified_save("mechanism_contrasts", contrasts, effects_plot)
     if parameter_rows:
         parameter_data = pd.DataFrame(parameter_rows).dropna(subset=["value"])
         def parameter_heatmap(ax, frame):
@@ -236,9 +307,40 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
             ax.set_xlabel("beta")
             ax.set_ylabel("lambda")
             ax.figure.colorbar(image, ax=ax)
-        from .research_data import digest
-        for key, group in parameter_data.groupby(["scenario_id", "condition"], sort=True):
-            save("lambda_beta_phase_" + digest(key)[:12], group, parameter_heatmap)
+        for condition, group in parameter_data.groupby("condition", sort=True):
+            group = group.assign(parameters=group["parameters"].map(lambda value: json.dumps(
+                {key: item for key, item in json.loads(value).items() if key not in {"lambda_h", "beta_0"}}, sort_keys=True)))
+            stratified_save("lambda_beta_phase_" + condition, group, parameter_heatmap)
+        manifests = sorted(root.glob("**/manifest.json"))
+        settings = json.loads(manifests[0].read_text(encoding="utf-8"))["configuration"].get("analysis", {}) if manifests else {}
+        key_fields = [*STRATA, "subject_id", "lambda_h", "beta_0"]
+        attention = parameter_data[parameter_data["condition"] == "attention_only"]
+        evaluation = parameter_data[parameter_data["condition"] == "evaluation_only"]
+        paired = attention.merge(evaluation, on=key_fields, validate="one_to_one", suffixes=("_a", "_e"))
+        for metric, direction, threshold in (("value", 1, "equivalence_margin"),
+                                              ("observed_rounds", -1, "rounds_equivalence_margin")):
+            if paired.empty or threshold not in settings:
+                continue
+            frame = paired.assign(value=direction * (paired[f"{metric}_a"] - paired[f"{metric}_e"]),
+                                  metric_direction=direction, equivalence_margin=settings[threshold])
+            frame["parameters"] = frame["parameters"].map(lambda value: json.dumps(
+                {key: item for key, item in json.loads(value).items() if key not in {"lambda_h", "beta_0"}}, sort_keys=True))
+            def superiority(ax, values):
+                from matplotlib.colors import ListedColormap
+                from matplotlib.patches import Patch
+                cells = values.groupby(["lambda_h", "beta_0"])["value"].mean().unstack()
+                margin = values["equivalence_margin"].iloc[0]
+                categories = np.where(cells > margin, 1, np.where(cells < -margin, -1, 0)).astype(float)
+                categories[cells.isna()] = np.nan
+                colors = [COLORS["evaluation_only"], COLORS["human_only"], COLORS["attention_only"]]
+                ax.imshow(categories, vmin=-1.5, vmax=1.5, origin="lower", aspect="auto", cmap=ListedColormap(colors))
+                ax.set_xticks(range(len(cells.columns)), cells.columns)
+                ax.set_yticks(range(len(cells.index)), cells.index)
+                ax.set(xlabel="beta", ylabel="lambda")
+                ax.legend(handles=[Patch(color=color, label=label) for color, label in zip(colors,
+                    ("Evaluation", "Practical equivalence", "Attention"))])
+            stratified_save("lambda_beta_relative_" + ("preference_margin" if metric == "value" else metric),
+                            frame, superiority)
         if parameter_data.empty:
             unavailable.append("lambda_beta_phase")
     else:
@@ -252,14 +354,11 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
     threshold_rows = []
     if threshold_path.exists():
         for summary in json.loads(threshold_path.read_text(encoding="utf-8")):
-            stratum = (f"{summary['condition']} / {summary['scenario_id']} / "
-                       f"{summary['parameters']}")
-            if summary.get("model_label"):
-                stratum += f" / {summary['model_label']}"
             threshold_rows.extend({"round": point["round"], "survival": point["survival"],
                                    "lower": point.get("survival_ci", [None, None])[0],
                                    "upper": point.get("survival_ci", [None, None])[1],
-                                   "condition": summary["condition"], "stratum": stratum}
+                                   "condition": summary["condition"], "stratum": summary["condition"],
+                                   **{key: summary.get(key) for key in STRATA}}
                                   for point in summary["survival_curve"])
     def time_plot(ax, frame):
         for stratum, group in frame.groupby("stratum", sort=True):
@@ -272,15 +371,17 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.set_xlabel("Round")
         ax.set_ylabel("Probability threshold not yet reached")
         ax.legend()
-    save("time_to_event", pd.DataFrame(threshold_rows), time_plot)
-    save("provider_failures", failure_frame, lambda ax, f: ax.bar(
+    stratified_save("time_to_event", pd.DataFrame(threshold_rows), time_plot)
+    stratified_save("provider_failures", failure_frame, lambda ax, f: ax.bar(
         f["condition"] + ":" + f["status"], f["count"], color=COLORS["failure"]))
-    save("signal_quality", pd.DataFrame(signal_quality), lambda ax, f: [
-        ax.plot(group["round"], group["confidence"], label=condition, color=COLORS.get(condition))
+    stratified_save("signal_quality", pd.DataFrame(signal_quality), lambda ax, f: [
+        ax.scatter(group["round"], group["confidence"], label=condition, color=COLORS.get(condition))
         for condition, group in f.groupby("condition")])
-    save("cross_model", pd.DataFrame(model_rows), lambda ax, f: ax.bar(
-        f.groupby("model")["status"].apply(lambda s: (s == "success").mean()).index,
-        f.groupby("model")["status"].apply(lambda s: (s == "success").mean()).values))
+    def model_plot(ax, frame):
+        rates = frame.assign(success=frame["status"] == "success").groupby(["model", "condition"])["success"].mean()
+        ax.bar([" / ".join(key) for key in rates.index], rates.values)
+        ax.tick_params(axis="x", labelrotation=90)
+    stratified_save("cross_model", pd.DataFrame(model_rows), model_plot, within=("model_id", "model_label"))
     cross_pair_path = root / "analysis" / "cross_model_paired.json"
     cross_pair_data = _read_json_rows(cross_pair_path) if cross_pair_path.exists() else pd.DataFrame()
     save("cross_model_effects", cross_pair_data, lambda ax, f: ax.errorbar(
@@ -295,7 +396,7 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         for (condition, metric), group in f.groupby(["condition", "metric"])])
     valid_results = results[results["status"] == "success"].copy()
     pair_keys = ["subject_id", "scenario_id", "sampling_batch", "replicate_id",
-                 "signal_trace_id", "parameters"]
+                 "signal_trace_id", "parameters", "random_seed"]
     paired_rows = []
     strata = ["scenario_id", "parameters", "model_label"]
     for (scenario_id, parameters, model_label), group in valid_results.groupby(strata, sort=True, dropna=False):
@@ -310,6 +411,8 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
                 for _, row in paired.dropna(subset=[treatment_col, human_col]).iterrows():
                     paired_rows.append({"scenario_id": scenario_id, "parameters": parameters,
                         "model_label": model_label,
+                        **{key: row.get(key, row.get(key + "_treatment")) for key in STRATA
+                           if key not in {"scenario_id", "parameters", "model_label"}},
                         "condition": condition, "subject_id": row["subject_id"],
                         "metric": metric, "difference": float(row[treatment_col] - row[human_col])})
     paired_subjects = pd.DataFrame(paired_rows)
@@ -325,10 +428,10 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.axhline(0, color="#777777", linewidth=1)
         ax.set_xticks(range(len(groups)), labels, rotation=90)
         ax.set_ylabel("Paired difference from Human Only")
-    save("paired_subject_effects", paired_subjects, paired_subject_plot)
-    for path in sorted((root / "scenarios").glob("*.json")):
+    stratified_save("paired_subject_effects", paired_subjects, paired_subject_plot)
+    for path in sorted(root.glob("**/scenarios/*.json")):
         scenario = json.loads(path.read_text(encoding="utf-8"))
-        conflict_rows.append({"scenario_id": scenario["scenario_id"],
+        conflict_rows.append({"scenario_id": scenario["scenario_id"], "random_seed": scenario.get("random_seed", 42),
                               "conflict_level": scenario["definition"].get("conflict_level", "registered"),
                               **scenario.get("conflict_metrics", {})})
     conflict_data = pd.DataFrame(conflict_rows)
@@ -345,10 +448,12 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
         ax.legend()
     save("task_conflicts", conflict_data, conflict_plot)
     if len(paired_subjects) and len(conflict_data):
-        by_conflict = paired_subjects.merge(conflict_data[["scenario_id", "conflict_level"]],
-                                             on="scenario_id", how="left", validate="many_to_one")
-        save("effects_by_task_conflict", by_conflict, lambda ax, frame: [
+        by_conflict = paired_subjects.drop(columns="conflict_level").merge(
+            conflict_data[["scenario_id", "random_seed", "conflict_level"]].drop_duplicates(),
+            on=["scenario_id", "random_seed"], how="left", validate="many_to_one")
+        stratified_save("effects_by_task_conflict", by_conflict, lambda ax, frame: [
             ax.scatter(np.full(len(group), index), group["difference"],
                        color=COLORS["additional"], alpha=.7)
             for index, (_, group) in enumerate(frame.groupby(["metric", "conflict_level"], sort=True))])
+    pd.DataFrame(index).to_csv(plot_dir / "strata.csv", index=False)
     return {"generated": generated, "unavailable": sorted(set(unavailable))}

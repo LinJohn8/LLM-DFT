@@ -118,6 +118,8 @@ def compute_local_uncertainty(
     Q_t_ai: float,
     history: Dict[str, object],
     params,
+    *,
+    diagnostics=None,
 ) -> np.ndarray:
     """
     功能说明:
@@ -165,6 +167,9 @@ def compute_local_uncertainty(
         if float(weights.sum()) <= 1e-12:
             weights = np.asarray([0.45, 0.15, 0.25], dtype=float)
         weights = weights / float(weights.sum())
+        if diagnostics is not None:
+            diagnostics.update(disagreement=weights[0] * disagreement_term,
+                               history=weights[1] * history_volatility, ambiguity=weights[2] * ambiguity_term)
 
         u_next = (
             weights[0] * disagreement_term
@@ -181,6 +186,10 @@ def compute_local_uncertainty(
         history_volatility = np.abs(m_t1 - m_prev)
     else:
         history_volatility = np.zeros_like(diff_term)
+    if diagnostics is not None:
+        diagnostics.update(disagreement=params.uncertainty_diff_weight * diff_term,
+                           confidence=params.uncertainty_conf_weight * conf_term,
+                           history=params.uncertainty_history_weight * history_volatility)
 
     u_next = (
         params.uncertainty_diff_weight * diff_term

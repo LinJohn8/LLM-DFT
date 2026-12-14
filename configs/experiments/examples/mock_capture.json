@@ -1,0 +1,75 @@
+{
+  "experiment": {
+    "id": "e1",
+    "conditions": [
+      "human_only",
+      "uncalibrated_attention_only",
+      "uncalibrated_evaluation_only",
+      "calibrated_attention_only",
+      "calibrated_evaluation_only"
+    ]
+  },
+  "data": {
+    "path": "configs/experiments/examples/synthetic_subjects.csv",
+    "synthetic": true
+  },
+  "sampling": {
+    "mode": "fixed",
+    "size": 2
+  },
+  "simulation": {
+    "max_rounds": 3,
+    "random_seed": 42
+  },
+  "scenarios": [
+    "wellbeing_default"
+  ],
+  "provider": {
+    "provider_type": "mock",
+    "attention": [
+      0.35,
+      0.1,
+      0.2,
+      0.15,
+      0.2
+    ],
+    "evaluation": [
+      [
+        0.8,
+        0.4,
+        0.7,
+        0.3,
+        0.8
+      ],
+      [
+        0.7,
+        0.7,
+        0.6,
+        0.7,
+        0.7
+      ],
+      [
+        0.6,
+        0.8,
+        0.5,
+        0.9,
+        0.5
+      ]
+    ],
+    "confidence": 0.8
+  },
+  "calibration": {
+    "enabled": true,
+    "scope": "per_subject",
+    "target": 0.005
+  },
+  "logging": {
+    "save_trajectory": true
+  },
+  "output": "outputs/development/mock",
+  "stage": "development",
+  "signals": {
+    "protocol": "fixed_temporal_sequence",
+    "destination": "outputs/signal_banks/mock.jsonl"
+  }
+}

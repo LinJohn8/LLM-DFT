@@ -11,11 +11,28 @@ def resolve_scenario(spec, seed):
     if isinstance(spec, str):
         return spec, SCENARIO_LIBRARY[spec]
     name = spec["id"]
+    seed = spec.get("generation_seed", seed)
+    if type(seed) is not int:
+        raise ValueError("generation_seed must be an integer")
     options = spec.get("options", ["Option_A", "Option_B", "Option_C"])
     if len(options) < 2 or len(set(options)) != len(options):
         raise ValueError("Scenario requires unique option names")
     if "matrix" in spec:
         matrix = np.asarray(spec["matrix"], dtype=float)
+    elif "attribute_tradeoff" in spec or "utility_closeness" in spec:
+        if any(spec.get(key) not in {"low", "high"} for key in
+               ("attribute_tradeoff", "utility_closeness")):
+            raise ValueError("Specify low or high for both independent conflict dimensions")
+        rng = random_stream(seed, "orthogonal_scenario", name)
+        gap = .025 if spec["utility_closeness"] == "high" else .12
+        means = .6 - np.linspace(0, gap, len(options))
+        means[0] = means[1] + gap
+        if spec["attribute_tradeoff"] == "high":
+            direction = rng.permutation([1., -1., 0., 0., 0.])
+            matrix = means[:, None] + np.linspace(-.24, .24, len(options))[:, None] * direction
+        else:
+            offsets = rng.uniform(-.08, .08, len(ATTRIBUTE_NAMES))
+            matrix = means[:, None] + offsets - offsets.mean()
     else:
         conflict = spec.get("conflict")
         if conflict not in {"low", "medium", "high"}:
@@ -30,10 +47,19 @@ def resolve_scenario(spec, seed):
         (matrix < 0) | (matrix > 1)
     ).any():
         raise ValueError("Scenario matrix dimensions or values are invalid")
-    return name, {"attribute_names": ATTRIBUTE_NAMES, "conflict_level": spec.get("conflict", "custom"),
+    scenario = {"attribute_names": ATTRIBUTE_NAMES, "conflict_level": spec.get("conflict", "custom"),
                   "options": [
         {"name": option, "description": option, "profile": dict(zip(ATTRIBUTE_NAMES, values))}
         for option, values in zip(options, matrix)]}
+    if "attribute_tradeoff" in spec:
+        metrics = conflict_metrics(scenario, [np.full(len(ATTRIBUTE_NAMES), 1 / len(ATTRIBUTE_NAMES))])
+        verified = {"attribute_tradeoff": "high" if metrics["attribute_tradeoff_fraction"] >= .8 else "low",
+                    "utility_closeness": "high" if metrics["uniform_utility_gap"] <= .05 else "low"}
+        if any(spec.get(key) != value for key, value in verified.items()):
+            raise ValueError(f"Scenario {name} failed its requested conflict constraints: {metrics}")
+        scenario.update(verified, conflict_level="/".join(verified.values()),
+                        generation={"seed": seed, "weight_protocol": "uniform", "metrics": metrics})
+    return name, scenario
 
 
 def conflict_metrics(scenario, weights):

@@ -247,12 +247,14 @@ def run_single_subject_simulation(
             uncertainty_ref = M_t1_h
             q_for_uncertainty = 1.0
 
+        uncertainty_components = {} if round_observer is not None else None
         U_t1_h = compute_local_uncertainty(
             M_t1_h,
             uncertainty_ref,
             q_for_uncertainty,
             history={"M_history": m_history},
             params=config,
+            diagnostics=uncertainty_components,
         )
         S_t_h = build_feedback_matrix(M_t1_h, U_t1_h, config) if fixed_feedback is None else fixed_feedback
         base_noise = paired_noise(round_t, num_options) if paired_noise is not None else None
@@ -312,6 +314,8 @@ def run_single_subject_simulation(
                 W_for_evaluation=w_for_evaluation.copy(), base_noise=base_noise, noise_scale=sigma,
                 counterfactual_extension=final_preference is not None,
                 stop_reason=reason if final_preference is None else None,
+                uncertainty_components=uncertainty_components,
+                feedback_spectral_radius=float(np.max(np.abs(np.linalg.eigvals(S_t_h)))),
             )
         if intervention_diagnostics:
             from .interventions import decompose_valence, valence_perturbations

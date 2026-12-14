@@ -1,0 +1,3 @@
+subject_id,prior_group,prior_certainty_score
+mock_subject_01,weak_prior,0.2
+mock_subject_02,strong_prior,0.8

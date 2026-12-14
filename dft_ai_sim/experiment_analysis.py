@@ -7,12 +7,13 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 from .mechanical_baseline import evaluation_metrics
+from .mechanism_analysis import STRATA, matched_contrasts
 
 from .experiment_runner import atomic_json
 from .research_statistics import (threshold_summary, paired_differences, paired_summary,
                                   paired_sign_flip_test, holm_adjust)
 
-PAIR_KEYS = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "parameters", "model_label"]
+PAIR_KEYS = ["subject_id", "scenario_id", "sampling_batch", "replicate_id", "parameters", "model_label", "random_seed"]
 CROSS_MODEL_PAIR_KEYS = [key for key in PAIR_KEYS if key != "model_label"]
 
 
@@ -38,9 +39,7 @@ def _pair_trace_audit(left, right, keys):
 
 def load_results(output):
     root = Path(output)
-    paths = sorted((root / "trajectories").glob("*.json"))
-    if not paths:
-        paths = sorted(root.glob("*/trajectories/*.json"))
+    paths = sorted(root.glob("**/trajectories/*.json"))
     if not paths:
         raise FileNotFoundError("No trajectory records found")
     records = []
@@ -49,6 +48,11 @@ def load_results(output):
         row = {**artifact["job"], "model_label": artifact["job"].get("model_label") or
                artifact.get("provider", {}).get("model_id"), "status": artifact["status"], "artifact": str(path)}
         parameters = row["parameters"]
+        row["random_seed"] = row.get("random_seed", 42)
+        row["model_id"] = row.get("model_id") or next(
+            (signal.get("model") for signal in artifact.get("signals", []) if signal.get("model")), None)
+        row["calibration_target"] = row.get("calibration_target", (artifact.get("calibration") or {}).get("target"))
+        row["stop_reason"] = artifact.get("stop_reason", artifact["status"])
         row["confidence_override"] = parameters.get("confidence_override") if isinstance(parameters, dict) else None
         row["parameter_base"] = json.dumps({key: value for key, value in parameters.items()
                                             if key != "confidence_override"}, sort_keys=True)
@@ -84,15 +88,15 @@ def load_results(output):
                     np.asarray(last["M_t_ai"], dtype=float),
                     np.asarray(first["W0_h"], dtype=float),
                     choice=first["option_names"].index(artifact["result"]["final_choice"]),
-                )
-                row["initial_evaluation_alignment"] = metrics["initial_alignment"]
-                row["final_evaluation_alignment"] = metrics["final_alignment"]
-                row["evaluation_alignment_change"] = metrics["alignment_change"]
-                row["evaluation_distance_frobenius"] = metrics["frobenius_distance"]
-                row["evaluation_distance_l1"] = metrics["l1_distance"]
-                row["evaluation_normalized_distance_reduction"] = metrics["normalized_distance_reduction"]
-                row["evaluation_ranking_agreement"] = metrics["ranking_agreement"]
-                row["evaluation_choice_agreement"] = metrics["choice_agreement"]
+                ) if artifact.get("ai_reference_available", True) else {}
+                row["initial_evaluation_alignment"] = metrics.get("initial_alignment")
+                row["final_evaluation_alignment"] = metrics.get("final_alignment")
+                row["evaluation_alignment_change"] = metrics.get("alignment_change")
+                row["evaluation_distance_frobenius"] = metrics.get("frobenius_distance")
+                row["evaluation_distance_l1"] = metrics.get("l1_distance")
+                row["evaluation_normalized_distance_reduction"] = metrics.get("normalized_distance_reduction")
+                row["evaluation_ranking_agreement"] = metrics.get("ranking_agreement")
+                row["evaluation_choice_agreement"] = metrics.get("choice_agreement")
         else:
             row["stop_reason"] = artifact.get("stop_reason", artifact["status"])
         records.append(row)
@@ -111,7 +115,7 @@ def analyze(output):
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     else:
-        child_manifests = sorted(output.glob("*/manifest.json"))
+        child_manifests = sorted(output.glob("**/manifest.json"))
         if not child_manifests:
             raise FileNotFoundError("No experiment manifest found")
         manifest = json.loads(child_manifests[0].read_text(encoding="utf-8"))
@@ -119,11 +123,13 @@ def analyze(output):
     settings = manifest["configuration"].get("analysis", {})
     bootstrap_samples = settings.get("bootstrap_samples", 1000)
     comparison_round = settings.get("comparison_round")
-    summary_fields = ["scenario_id", "condition", "parameters", "model_label"]
+    summary_fields = [key for key in STRATA if key in results] + ["condition"]
     for keys, group in valid.groupby(summary_fields, sort=True, dropna=False):
         summary = threshold_summary(group, horizon, bootstrap_samples=bootstrap_samples)
         summaries.append(dict(zip(summary_fields, (None if pd.isna(key) else key for key in keys)), **summary))
     atomic_json(target / "threshold_summary.json", summaries)
+    (results.groupby([*summary_fields, "status", "stop_reason"], dropna=False).size().rename("count")
+     .reset_index().to_csv(target / "censoring_summary.csv", index=False))
     if manifest["plan"]["experiment"] == "e0":
         reference = manifest.get("historical_reference")
         report = {"reference_available": reference is not None, "comparisons": [],
@@ -156,9 +162,14 @@ def analyze(output):
                     for artifact in artifacts if artifact.get("calibration")]
     if calibrations:
         calibration_table = pd.DataFrame(calibrations)
+        calibration_table["parameters"] = calibration_table["parameters"].map(lambda value: json.dumps(value, sort_keys=True))
+        if "random_seed" not in calibration_table:
+            calibration_table["random_seed"] = manifest["configuration"].get("simulation", {}).get("random_seed", 42)
         calibration_table.to_csv(target / "calibration_diagnostics.csv", index=False)
         reachable = []
         for row in calibrations:
+            if not row.get("estimated_ranges"):
+                continue
             for index, pathway in enumerate(("attention", "evaluation")):
                 bounds = row["estimated_ranges"][index]
                 reachable.append({"status": row["status"], "scenario_id": row["scenario_id"],
@@ -168,9 +179,19 @@ def analyze(output):
                     "matched": row["matched"], "failure_reason": row["reason"],
                     "at_bounds": row["at_bounds"][index]})
         pd.DataFrame(reachable).to_csv(target / "calibration_reachable_ranges.csv", index=False)
-        rates = calibration_table.groupby(["scenario_id", "condition", "mode", "target"])["matched"].agg(
+        rates = calibration_table.groupby([key for key in [*STRATA, "condition", "mode", "target"]
+            if key in calibration_table], dropna=False)["matched"].agg(
             matched="sum", attempted="size", match_rate="mean").reset_index()
         rates.to_csv(target / "calibration_match_rates.csv", index=False)
+        calibration_units = calibration_table.drop_duplicates(subset=PAIR_KEYS)
+        for matched in (True, False):
+            label = "matched" if matched else "unmatched"
+            calibration_units[calibration_units["matched"] == matched].to_csv(
+                target / f"calibration_{label}_samples.csv", index=False)
+        fields = [key for key in STRATA if key in calibration_units]
+        (calibration_units.groupby(fields, dropna=False)["matched"].agg(planned="size", matched="sum")
+         .assign(unmatched=lambda frame: frame["planned"] - frame["matched"])
+         .reset_index().to_csv(target / "calibration_summary.csv", index=False))
     fixed_rows, unavailable_windows, mechanical_rows = [], [], []
     for artifact in artifacts:
         if artifact["status"] != "success":
@@ -210,10 +231,12 @@ def analyze(output):
             if not decomposition:
                 continue
             for component, vector in decomposition.items():
-                decomposition_rows.append({**artifact["job"], "round_t": step["round_t"],
+                decomposition_rows.extend({**artifact["job"], "round_t": step["round_t"],
                     "component": component, "valence_l1": float(np.abs(vector).sum()),
                     "valence_l2": float(np.linalg.norm(vector)),
-                    "counterfactual_extension": bool(step.get("counterfactual_extension"))})
+                    "option": option, "signed_valence": float(value),
+                    "counterfactual_extension": bool(step.get("counterfactual_extension"))}
+                    for option, value in zip(step["option_names"], vector, strict=True))
     if decomposition_rows:
         pd.DataFrame(decomposition_rows).to_csv(target / "valence_decomposition.csv", index=False)
     if comparison_round is not None:
@@ -273,9 +296,10 @@ def analyze(output):
         join_fields = pair_keys + ["condition"]
         valid = valid.merge(trajectory_metrics[join_fields + ["early_stage_divergence_l2",
                             "margin_auc_common_window"]], on=join_fields, how="left", validate="one_to_one")
+    matched_contrasts(results, valid, target, atomic_json, bootstrap_samples)
     comparisons, incomplete_pairs, pair_diagnostics = [], [], []
     if valid["model_label"].notna().any():
-        model_summary = valid.groupby("model_label", dropna=False).agg(
+        model_summary = valid.groupby(summary_fields, dropna=False).agg(
             trajectories=("subject_id", "size"), threshold_rate=("threshold_reached", "mean"),
             mean_observed_rounds=("observed_rounds", "mean"),
             mean_preference_margin=("preference_margin", "mean")).reset_index()
@@ -283,10 +307,13 @@ def analyze(output):
         cross_pairs = []
         pair_keys = CROSS_MODEL_PAIR_KEYS + ["condition"]
         labels = sorted(valid["model_label"].dropna().unique())
-        for left_index, left_label in enumerate(labels):
-            for right_label in labels[left_index + 1:]:
-                left = valid[valid["model_label"] == left_label]
-                right = valid[valid["model_label"] == right_label]
+        model_strata = [key for key in summary_fields if key not in {"model_id", "model_label"}]
+        from itertools import combinations
+        for stratum, subset in valid.groupby(model_strata, dropna=False):
+            strata = {key: None if pd.isna(value) else value for key, value in zip(model_strata, stratum)}
+            for left_label, right_label in combinations(labels, 2):
+                left = subset[subset["model_label"] == left_label]
+                right = subset[subset["model_label"] == right_label]
                 for metric in ("threshold_reached", "observed_rounds", "preference_margin",
                                "initial_preference_margin", "final_uncertainty_mean",
                                "initial_uncertainty_mean", "observed_process_noise_l2",
@@ -297,7 +324,7 @@ def analyze(output):
                     try:
                         pairs = paired_differences(left, right, metric, keys=pair_keys)
                     except ValueError as exc:
-                        incomplete_pairs.append({"model_left": left_label, "model_right": right_label,
+                        incomplete_pairs.append({**strata, "model_left": left_label, "model_right": right_label,
                                                  "metric": metric, "reason": str(exc)})
                         continue
                     if pairs.empty:
@@ -305,7 +332,7 @@ def analyze(output):
                     summary = paired_summary(pairs, cluster="subject_id", bootstrap_samples=1000)
                     test = paired_sign_flip_test(pairs, cluster="subject_id", permutations=1000)
                     trace_pairs = _pair_trace_audit(left, right, pair_keys)
-                    cross_pairs.append({"model_left": left_label, "model_right": right_label,
+                    cross_pairs.append({**strata, "model_left": left_label, "model_right": right_label,
                                         "metric": metric, "signal_trace_audit": trace_pairs,
                                         **summary, "p_value": test["p_value"]})
         atomic_json(target / "cross_model_paired.json", cross_pairs)
@@ -471,7 +498,7 @@ def analyze(output):
     if "prior_group" in valid:
         prior_effects = []
         for keys, group in valid.dropna(subset=["prior_group"]).groupby(
-            ["scenario_id", "parameters", "prior_group"], sort=True):
+            ["scenario_id", "parameters", "prior_group", "model_label", "random_seed"], sort=True, dropna=False):
             attention = group[group["condition"] == "attention_only"]
             evaluation = group[group["condition"] == "evaluation_only"]
             for metric in ("observed_rounds", "preference_margin", "early_stage_divergence_l2"):
@@ -485,7 +512,8 @@ def analyze(output):
                 summary = paired_summary(pairs, cluster="subject_id", bootstrap_samples=1000)
                 test = paired_sign_flip_test(pairs, cluster="subject_id", permutations=1000)
                 prior_effects.append({"scenario_id": keys[0], "parameters": keys[1],
-                                      "prior_group": keys[2], "metric": metric, **summary,
+                                      "prior_group": keys[2], "model_label": None if pd.isna(keys[3]) else keys[3],
+                                      "random_seed": keys[4], "metric": metric, **summary,
                                       "p_value": test["p_value"]})
         if prior_effects:
             adjusted = holm_adjust([row["p_value"] for row in prior_effects])

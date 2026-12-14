@@ -1,17 +1,35 @@
 """Strict signal validation and replay for research workflows."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import json
 import os
-from pathlib import Path
-import time
 from typing import Mapping
+from urllib.parse import urlsplit
 
 import numpy as np
 
 from .research_data import digest
 from .rate_limit import wait_for_rate_limit
+from .token_budget import BudgetExhausted, RequestLedger, normalize_usage
+
+LIVE_TYPES = {"openai_compatible", "deepseek", "minimax_openai", "minimax_anthropic", "anthropic_compatible"}
+SIGNAL_KEYS = ("A_t_ai", "M_t_ai", "Q_t_ai")
+
+
+def check_context(spec, state_source):
+    mode = spec.get("context_mode", "task_only")
+    endpoint = urlsplit(spec["base_url"])
+    if endpoint.username or endpoint.password or endpoint.query or endpoint.fragment or not endpoint.hostname:
+        raise ValueError("Invalid provider endpoint")
+    if mode == "local_closed_loop":
+        if endpoint.scheme not in {"http", "https"} or endpoint.hostname not in {"127.0.0.1", "::1"} or not spec.get("allow_local_state"):
+            raise ValueError("Local state requires explicit permission and a literal loopback endpoint")
+    elif endpoint.scheme != "https":
+        raise ValueError("External research endpoints require HTTPS")
+    if mode in {"synthetic_state", "synthetic_closed_loop"} and state_source != "synthetic":
+        raise ValueError("External state feedback requires synthetic data")
+    return mode
 
 
 @dataclass(frozen=True)
@@ -70,7 +88,15 @@ class CheckedProvider:
             payload = self.provider.generate_ai_signals(subject_state, round_t)
             if payload.get("fallback_used", False):
                 raise RuntimeError("Research provider used fallback")
-            return validate_payload(payload, self.n_options, self.n_attributes).as_payload()
+            validated = validate_payload(payload, self.n_options, self.n_attributes).as_payload()
+            audit = dict(validated.get("_audit", {}))
+            clean = {key: validated[key] for key in SIGNAL_KEYS}
+            audit.setdefault("original_signal", clean)
+            audit.setdefault("validated_signal", clean)
+            validated["_audit"] = audit
+            return validated
+        except BudgetExhausted:
+            raise
         except Exception as exc:
             raise SignalProviderError(type(exc).__name__, getattr(exc, "status_code", None)) from exc
 
@@ -152,6 +178,17 @@ class MockProvider:
         return self.signal.as_payload()
 
 
+class UnusedSignals:
+    """Numerical placeholders are internal to DFT's disabled pathways."""
+    def __init__(self, scenario):
+        self.shape = (len(scenario["options"]), len(scenario["attribute_names"]))
+
+    def generate_ai_signals(self, subject_state, round_t):
+        return {"A_t_ai": np.full(self.shape[1], 1 / self.shape[1]), "M_t_ai": np.full(self.shape, .5),
+                "Q_t_ai": .5, "provider": "none", "mode": "not_requested",
+                "_audit": {"ai_reference_available": False}}
+
+
 class ConfidenceOverride:
     def __init__(self, provider, confidence):
         self.provider, self.confidence = provider, confidence
@@ -159,6 +196,9 @@ class ConfidenceOverride:
     def generate_ai_signals(self, subject_state, round_t):
         payload = dict(self.provider.generate_ai_signals(subject_state, round_t))
         audit = dict(payload.get("_audit", {}))
+        base = {key: payload[key] for key in SIGNAL_KEYS}
+        audit.setdefault("original_signal", base)
+        audit.setdefault("validated_signal", base)
         audit["confidence_override"] = {"original": payload["Q_t_ai"], "used": self.confidence}
         payload["_audit"] = audit
         payload["Q_t_ai"] = self.confidence
@@ -167,39 +207,31 @@ class ConfidenceOverride:
 
 class ReplayProvider:
     """Use a distinct exact trace key for every subject, scenario and round."""
-    def __init__(self, path, scenario_id, signal_source_id, signal_trace_id):
+    def __init__(self, path, scenario_id, signal_source_id, signal_trace_id, records=None):
         self.scenario_id = str(scenario_id)
         self.source_id, self.trace_id = str(signal_source_id), str(signal_trace_id)
-        self.records = {}
-        with Path(path).open(encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, 1):
-                record = json.loads(line)
-                key = tuple(str(record[k]) for k in
-                            ("subject_id", "scenario_id", "round_t", "signal_source_id", "signal_trace_id"))
-                if key in self.records:
-                    raise ValueError(f"Duplicate replay key on line {line_number}: {key}")
-                signal = {k: record[k] for k in ("A_t_ai", "M_t_ai", "Q_t_ai")}
-                if "signal_hash" in record and record["signal_hash"] != digest(signal):
-                    raise ValueError(f"Replay signal hash mismatch on line {line_number}")
-                self.records[key] = record
+        from .signal_bank import read_bank
+        self.records = read_bank(path) if records is None else records
 
     def generate_ai_signals(self, subject_state, round_t):
         key = (str(subject_state["subject_id"]), self.scenario_id, str(round_t), self.source_id, self.trace_id)
         if key not in self.records:
             raise KeyError(f"Missing replay signal: {key}")
         record = self.records[key]
-        if record.get("status", "success") != "success":
+        if record.get("generation_status", record.get("status", "success")) != "success":
             raise ValueError(f"Replay signal is not successful: {key}")
         return {"A_t_ai": record["A_t_ai"], "M_t_ai": record["M_t_ai"], "Q_t_ai": record["Q_t_ai"],
-                "provider": record.get("provider", "unknown"), "model": record.get("model", "unknown"),
+                "provider": record.get("provider_type", record.get("provider", "unknown")),
+                "model": record.get("model_id", record.get("model", "unknown")),
                 "mode": "replay", "signal_source_id": self.source_id, "signal_trace_id": self.trace_id,
-                "_audit": {"replay_metadata": record.get("metadata", {}),
+                "_audit": {"replay_metadata": {key: record.get(key) for key in
+                           ("capture_protocol", "source_condition", "context_mode", "prompt_version", "original_decision_round")},
                            "signal_hash": digest({k: record[k] for k in ("A_t_ai", "M_t_ai", "Q_t_ai")})}}
 
 
 class OpenAICompatibleProvider:
     """Explicit model and endpoint, with unified JSON signals and no fallback."""
-    def __init__(self, spec, scenario, *, allow_live):
+    def __init__(self, spec, scenario, *, allow_live, ledger=None, state_source="questionnaire"):
         if not allow_live:
             raise PermissionError("Live provider requires explicit --allow-live authorization")
         from openai import OpenAI
@@ -210,8 +242,22 @@ class OpenAICompatibleProvider:
         if not key:
             raise ValueError(f"Missing provider environment variable: {spec['api_key_env']}")
         self.spec, self.scenario = dict(spec), scenario
-        self.client = OpenAI(api_key=key, base_url=spec["base_url"],
-                             timeout=float(spec.get("timeout", 60)), max_retries=int(spec.get("max_retries", 2)))
+        self.kind = spec.get("provider_type", "openai_compatible")
+        self.context_mode = check_context(spec, state_source)
+        self.state_source = state_source
+        self.ledger = ledger or RequestLedger()
+        self.request_context = {}
+        self.anthropic = self.kind in {"minimax_anthropic", "anthropic_compatible"}
+        kwargs = {"api_key": key, "base_url": spec["base_url"],
+                  "timeout": float(spec.get("timeout", 60)), "max_retries": 0}
+        if self.context_mode == "local_closed_loop":
+            import httpx
+            kwargs["http_client"] = httpx.Client(trust_env=False, follow_redirects=False)
+        if self.anthropic:
+            from anthropic import Anthropic
+            self.client = Anthropic(**kwargs)
+        else:
+            self.client = OpenAI(**kwargs)
 
     def generate_ai_signals(self, subject_state, round_t):
         options = [option["name"] for option in self.scenario["options"]]
@@ -224,25 +270,75 @@ class OpenAICompatibleProvider:
 
         def request(instruction, signal_type):
             prompt = instruction + " Use the option and attribute order given. Data: " + context
-            wait_for_rate_limit(
-                self.spec["base_url"] + "/" + self.spec["model_id"],
-                self.spec.get("requests_per_minute"))
-            started = time.monotonic()
+            capability = self.spec.get("capabilities", {})
             request_options = {"model": self.spec["model_id"],
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": float(self.spec.get("temperature", .2)),
-                "response_format": {"type": "json_object"}}
-            for name in ("top_p", "max_tokens", "seed"):
-                if name in self.spec:
+                               "messages": [{"role": "user", "content": prompt}]}
+            omitted = []
+            if capability.get("response_format", not self.anthropic) and not self.anthropic:
+                request_options["response_format"] = {"type": "json_object"}
+            else:
+                omitted.append("response_format")
+            for name in ("temperature", "top_p", "max_tokens", "seed", "reasoning_effort"):
+                if name in self.spec and capability.get(name, not self.anthropic or name not in {"seed", "reasoning_effort"}):
                     request_options[name] = self.spec[name]
-            response = self.client.chat.completions.create(**request_options)
-            raw = response.choices[0].message.content
-            if raw is None:
-                raise ValueError("Provider returned empty content")
-            usage = response.usage.model_dump() if response.usage is not None else None
-            requests.append({"signal_type": signal_type, "prompt_hash": digest(prompt), "raw_text": raw,
-                             "latency_seconds": time.monotonic() - started, "usage": usage})
-            return json.loads(raw)
+                elif name in self.spec:
+                    omitted.append(name)
+            if self.anthropic:
+                request_options.setdefault("max_tokens", 200)
+                if "thinking" in self.spec:
+                    request_options["thinking"] = self.spec["thinking"]
+            audit = {"prompt_hash": digest(prompt), "request_settings": {k: v for k, v in request_options.items()
+                     if k != "messages"}, "omitted_options": omitted}
+            identity = {**self.request_context, **audit, "round_t": round_t}
+            cache_key = digest([self.kind, self.spec["base_url"], signal_type, identity]) if self.ledger.path else None
+            if cache_key in self.ledger.cache:
+                event = self.ledger.cache[cache_key]
+                requests.append({**audit, "signal_type": signal_type, "reused_attempt": event["attempt"],
+                                 "request_count": 0, "request_latency": 0.0})
+                return event["accepted_signal"]
+            for attempt in range(self.spec.get("max_retries", 2) + 1):
+                wait_for_rate_limit(self.spec["base_url"] + "/" + self.spec["model_id"], self.spec.get("requests_per_minute"))
+                budget_spec = {k: v for k, v in self.spec.items() if k != "max_tokens"}
+                if "max_tokens" in request_options:
+                    budget_spec["max_tokens"] = request_options["max_tokens"]
+                input_floor = len(prompt.encode("utf-8")) + 64 if self.ledger.settings.get("strict") else 0
+                ticket = self.ledger.reserve({**identity, "cache_key": cache_key}, budget_spec,
+                                             signal_type, attempt, input_floor=input_floor)
+                usage = normalize_usage(None, anthropic=self.anthropic)
+                try:
+                    if self.anthropic:
+                        response = self.client.messages.create(**request_options)
+                        raw = "".join(block.text for block in response.content if block.type == "text")
+                    else:
+                        response = self.client.chat.completions.create(**request_options)
+                        raw = response.choices[0].message.content
+                    usage = normalize_usage(response.usage.model_dump() if response.usage is not None else None,
+                                            anthropic=self.anthropic)
+                    parsed = json.loads(raw or "")
+                    keys = {"attention": {"A_t_ai"}, "evaluation": {"M_t_ai"}, "confidence": {"Q_t_ai"},
+                            "unified": set(SIGNAL_KEYS)}[signal_type]
+                    if not isinstance(parsed, dict) or set(parsed) != keys:
+                        raise ValueError("Provider returned unexpected JSON fields")
+                    if signal_type == "unified":
+                        validate_payload(parsed, len(options), len(attributes))
+                    elif signal_type == "attention":
+                        validate_payload({**parsed, "M_t_ai": np.full((len(options), len(attributes)), .5),
+                                          "Q_t_ai": .5}, len(options), len(attributes))
+                    elif signal_type == "evaluation":
+                        validate_payload({**parsed, "A_t_ai": np.full(len(attributes), 1 / len(attributes)),
+                                          "Q_t_ai": .5}, len(options), len(attributes))
+                    elif type(parsed["Q_t_ai"]) not in (int, float) or not 0 <= parsed["Q_t_ai"] <= 1:
+                        raise ValueError("Invalid confidence signal")
+                except Exception as exc:
+                    requests.append(self.ledger.complete(ticket, usage, error=exc))
+                    status = getattr(exc, "status_code", None)
+                    if attempt == self.spec.get("max_retries", 2) or not (status in {408, 409, 429} or
+                            isinstance(status, int) and status >= 500 or type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}):
+                        raise
+                else:
+                    event = self.ledger.complete(ticket, usage, accepted_signal=parsed)
+                    requests.append({key: value for key, value in event.items() if key != "accepted_signal"})
+                    return parsed
 
         mode = self.spec.get("generation_mode", "unified_call")
         if mode == "unified_call":
@@ -256,46 +352,34 @@ class OpenAICompatibleProvider:
             payload = {**attention, **evaluation, **confidence}
         signal = validate_payload(payload, len(options), len(attributes))
         return AISignal(signal.attention, signal.evaluation, signal.confidence,
-                        {"provider": "openai_compatible", "model": self.spec["model_id"], "mode": "live",
-                         "_audit": {"prompt_version": "research_v1", "generation_mode": mode,
-                                    "request_count": len(requests), "requests": requests}}).as_payload()
+                        {"provider": self.kind, "model": self.spec["model_id"], "mode": "live",
+                         "_audit": {"prompt_version": "research_v2", "generation_mode": mode,
+                                    "context_mode": self.context_mode, "state_source": self.state_source,
+                                    "dynamic_feedback": self.context_mode != "task_only",
+                                    "request_count": sum(event["request_count"] for event in requests),
+                                    "requests": requests}}).as_payload()
 
 
-def create_provider(spec, scenario, config, *, allow_live=False):
+def create_provider(spec, scenario, config, *, allow_live=False, ledger=None, state_source="questionnaire",
+                    replay_records=None):
     provider_type = spec["provider_type"]
     n_options, n_attributes = len(scenario["options"]), len(scenario["attribute_names"])
     if provider_type == "mock":
         provider = MockProvider(AISignal(spec["attention"], spec["evaluation"], spec["confidence"],
                                          {"provider": "mock", "model": "mock", "mode": "mock"}))
     elif provider_type == "replay":
-        provider = ReplayProvider(spec["path"], spec["scenario_id"], spec["signal_source_id"], spec["signal_trace_id"])
+        provider = ReplayProvider(spec["path"], spec["scenario_id"], spec["signal_source_id"], spec["signal_trace_id"],
+                                  records=replay_records)
     elif provider_type == "rule":
         from .ai_module import RuleBasedProvider
         provider = RuleBasedProvider(config, scenario)
-    elif provider_type == "openai_compatible":
-        provider = OpenAICompatibleProvider(spec, scenario, allow_live=allow_live)
-    elif provider_type in {"deepseek", "minimax_openai", "minimax_anthropic"}:
-        if not allow_live:
-            raise PermissionError("Live provider requires explicit --allow-live authorization")
-        from .ai_module import DeepSeekProvider, MiniMaxOpenAIProvider, MiniMaxAnthropicProvider
-        for key in ("model_id", "base_url", "api_key_env"):
-            if not isinstance(spec.get(key), str) or not spec[key].strip():
-                raise ValueError(f"Missing provider field: {key}")
-        api_key = os.environ.get(spec["api_key_env"])
-        if not api_key:
-            raise ValueError(f"Missing provider environment variable: {spec['api_key_env']}")
-        config = replace(config, **{f"{provider_type}_api_key": api_key,
-                                   f"{provider_type}_base_url": spec["base_url"],
-                                   f"{provider_type}_model": spec["model_id"],
-                                   "llm_requests_per_minute": spec.get("requests_per_minute")})
-        provider = {"deepseek": DeepSeekProvider, "minimax_openai": MiniMaxOpenAIProvider,
-                    "minimax_anthropic": MiniMaxAnthropicProvider}[provider_type](config, scenario)
+    elif provider_type in LIVE_TYPES:
+        provider = OpenAICompatibleProvider(spec, scenario, allow_live=allow_live, ledger=ledger, state_source=state_source)
     else:
         raise ValueError(f"Unsupported provider type: {provider_type}")
     if "confidence_override" in spec:
         provider = ConfidenceOverride(provider, float(spec["confidence_override"]))
-    checked = CheckedProvider(provider, n_options, n_attributes, task_only_context=provider_type in
-        {"openai_compatible", "deepseek", "minimax_openai", "minimax_anthropic"}
+    checked = CheckedProvider(provider, n_options, n_attributes, task_only_context=provider_type in LIVE_TYPES
         and spec.get("context_mode", "task_only") == "task_only")
     if not getattr(config, "signal_noise_enabled", False) and np.isclose(
             getattr(config, "ai_signal_scale", 1.0), 1.0):
@@ -310,3 +394,11 @@ def create_provider(spec, scenario, config, *, allow_live=False):
     if not np.isfinite(config.signal_noise_scale) or config.signal_noise_scale < 0:
         raise ValueError("Artificial signal noise scale must be finite and nonnegative")
     return SignalNoiseProvider(provider, config)
+
+
+def set_request_context(provider, context):
+    while provider is not None:
+        if isinstance(provider, OpenAICompatibleProvider):
+            provider.request_context = context
+            return
+        provider = getattr(provider, "provider", None)

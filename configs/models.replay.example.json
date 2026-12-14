@@ -1,0 +1,39 @@
+{
+  "models": {
+    "model_01": {
+      "enabled": true,
+      "provider_type": "replay",
+      "path": "outputs/signal_banks/model_01.jsonl",
+      "signal_source_id": "configure-signal-source-id",
+      "signal_trace_id": "configure-signal-trace-id"
+    },
+    "model_02": {
+      "enabled": true,
+      "provider_type": "replay",
+      "path": "outputs/signal_banks/model_02.jsonl",
+      "signal_source_id": "configure-signal-source-id",
+      "signal_trace_id": "configure-signal-trace-id"
+    },
+    "model_03": {
+      "enabled": true,
+      "provider_type": "replay",
+      "path": "outputs/signal_banks/model_03.jsonl",
+      "signal_source_id": "configure-signal-source-id",
+      "signal_trace_id": "configure-signal-trace-id"
+    },
+    "model_04": {
+      "enabled": true,
+      "provider_type": "replay",
+      "path": "outputs/signal_banks/model_04.jsonl",
+      "signal_source_id": "configure-signal-source-id",
+      "signal_trace_id": "configure-signal-trace-id"
+    },
+    "model_05": {
+      "enabled": true,
+      "provider_type": "replay",
+      "path": "outputs/signal_banks/model_05.jsonl",
+      "signal_source_id": "configure-signal-source-id",
+      "signal_trace_id": "configure-signal-trace-id"
+    }
+  }
+}

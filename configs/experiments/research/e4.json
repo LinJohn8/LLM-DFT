@@ -1,0 +1,97 @@
+{
+  "experiment": {
+    "id": "e4",
+    "conditions": [
+      "human_only",
+      "attention_only",
+      "evaluation_only",
+      "original_full_ai",
+      "strict_dual_path",
+      "decoupled_dual_path",
+      "uniform_dual_path",
+      "strict_dual_path_feedback_off",
+      "strict_dual_path_feedback_fixed",
+      "strict_dual_path_noise_off",
+      "frozen_evaluation_only"
+    ]
+  },
+  "data": {
+    "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
+    "mode": "corrected"
+  },
+  "sampling": {
+    "mode": "random",
+    "size": 100,
+    "batches": 2
+  },
+  "simulation": {
+    "max_rounds": 200,
+    "random_seed": 42
+  },
+  "scenarios": [
+    {
+      "id": "tradeoff_low_closeness_low_1",
+      "attribute_tradeoff": "low",
+      "utility_closeness": "low",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_high_closeness_high_1",
+      "attribute_tradeoff": "high",
+      "utility_closeness": "high",
+      "generation_seed": 420
+    }
+  ],
+  "provider": {
+    "provider_type": "mock",
+    "attention": [
+      0.35,
+      0.1,
+      0.2,
+      0.15,
+      0.2
+    ],
+    "evaluation": [
+      [
+        0.8,
+        0.4,
+        0.7,
+        0.3,
+        0.8
+      ],
+      [
+        0.7,
+        0.7,
+        0.6,
+        0.7,
+        0.7
+      ],
+      [
+        0.6,
+        0.8,
+        0.5,
+        0.9,
+        0.5
+      ]
+    ],
+    "confidence": 0.8
+  },
+  "logging": {
+    "save_trajectory": true,
+    "intervention_diagnostics": true,
+    "counterfactual_extension": true
+  },
+  "output": "outputs/research/e4_protocol",
+  "stage": "research",
+  "random_seeds": [
+    42,
+    73,
+    109
+  ],
+  "replicates": 2,
+  "analysis": {
+    "bootstrap_samples": 1000,
+    "comparison_round": 25,
+    "include_extensions": true
+  }
+}

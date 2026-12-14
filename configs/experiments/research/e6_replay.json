@@ -1,0 +1,71 @@
+{
+  "experiment": {
+    "id": "e6",
+    "conditions": [
+      "human_only",
+      "attention_only",
+      "evaluation_only",
+      "original_full_ai",
+      "strict_dual_path",
+      "decoupled_dual_path"
+    ],
+    "protocol": "cross_llm_shared_signals"
+  },
+  "data": {
+    "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
+    "mode": "corrected"
+  },
+  "sampling": {
+    "mode": "random",
+    "size": 100,
+    "batches": 2
+  },
+  "simulation": {
+    "max_rounds": 200,
+    "random_seed": 42
+  },
+  "scenarios": [
+    {
+      "id": "tradeoff_low_closeness_low_1",
+      "attribute_tradeoff": "low",
+      "utility_closeness": "low",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_high_closeness_high_1",
+      "attribute_tradeoff": "high",
+      "utility_closeness": "high",
+      "generation_seed": 420
+    }
+  ],
+  "provider": {
+    "provider_type": "multi",
+    "models_file": "../../models.replay.example.json"
+  },
+  "logging": {
+    "save_trajectory": true,
+    "counterfactual_extension": true
+  },
+  "output": "outputs/research/e6_replay_protocol",
+  "stage": "research",
+  "random_seeds": [
+    42,
+    73,
+    109
+  ],
+  "replicates": 2,
+  "analysis": {
+    "bootstrap_samples": 1000,
+    "comparison_round": 25,
+    "include_extensions": true
+  },
+  "budget": {
+    "strict": true,
+    "expected_rounds": 50,
+    "max_global_requests": 1000000,
+    "max_requests_per_model": 200000,
+    "max_global_tokens": 1500000000,
+    "max_concurrency": 1
+  },
+  "signal_request_strategy": "shared_reference"
+}

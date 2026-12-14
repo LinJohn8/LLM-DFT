@@ -1,0 +1,108 @@
+{
+  "experiment": {
+    "id": "e5",
+    "conditions": [
+      "human_only",
+      "attention_only",
+      "evaluation_only",
+      "strict_dual_path"
+    ]
+  },
+  "data": {
+    "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
+    "mode": "corrected"
+  },
+  "sampling": {
+    "mode": "random",
+    "size": 100,
+    "batches": 2
+  },
+  "simulation": {
+    "max_rounds": 200,
+    "random_seed": 42
+  },
+  "scenarios": [
+    {
+      "id": "tradeoff_low_closeness_low_1",
+      "attribute_tradeoff": "low",
+      "utility_closeness": "low",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_low_closeness_low_2",
+      "attribute_tradeoff": "low",
+      "utility_closeness": "low",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_low_closeness_high_1",
+      "attribute_tradeoff": "low",
+      "utility_closeness": "high",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_low_closeness_high_2",
+      "attribute_tradeoff": "low",
+      "utility_closeness": "high",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_high_closeness_low_1",
+      "attribute_tradeoff": "high",
+      "utility_closeness": "low",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_high_closeness_low_2",
+      "attribute_tradeoff": "high",
+      "utility_closeness": "low",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_high_closeness_high_1",
+      "attribute_tradeoff": "high",
+      "utility_closeness": "high",
+      "generation_seed": 420
+    },
+    {
+      "id": "tradeoff_high_closeness_high_2",
+      "attribute_tradeoff": "high",
+      "utility_closeness": "high",
+      "generation_seed": 420
+    }
+  ],
+  "provider": {
+    "provider_type": "rule"
+  },
+  "logging": {
+    "save_trajectory": true,
+    "counterfactual_extension": true
+  },
+  "output": "outputs/research/e5_protocol",
+  "stage": "research",
+  "random_seeds": [
+    42,
+    73,
+    109
+  ],
+  "replicates": 2,
+  "analysis": {
+    "bootstrap_samples": 1000,
+    "comparison_round": 25,
+    "include_extensions": true,
+    "equivalence_margin": 0.02,
+    "rounds_equivalence_margin": 2
+  },
+  "parameters": {
+    "lambda_h": [
+      0.1,
+      0.22,
+      0.35
+    ],
+    "beta_0": [
+      0.15,
+      0.25,
+      0.4
+    ]
+  }
+}

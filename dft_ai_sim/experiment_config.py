@@ -9,6 +9,7 @@ from pathlib import Path
 from decimal import Decimal
 
 from .config import SCENARIO_LIBRARY, SimulationConfig
+from .research_providers import LIVE_TYPES, check_context
 
 
 CONDITIONS = {
@@ -24,13 +25,19 @@ CONDITIONS = {
     "strict_dual_path_noise_off": (True, True, False, "dynamic", True, 0.0),
 }
 
+CALIBRATED_CONDITIONS = {"calibrated_attention_only", "calibrated_evaluation_only"}
+E1_PAIRED = ["human_only", "uncalibrated_attention_only", "uncalibrated_evaluation_only",
+             "calibrated_attention_only", "calibrated_evaluation_only"]
+CONDITIONS.update({name: CONDITIONS[name.split("_", 1)[1]] for name in E1_PAIRED[1:]})
+CONDITIONS["frozen_evaluation_only"] = (False, True, False, "initial", True, None)
+
 PACKAGES = {
     "e0": ["human_only", "attention_only", "evaluation_only", "original_full_ai"],
     "e1": ["human_only", "attention_only", "evaluation_only"],
     "e2": ["human_only", "attention_only", "evaluation_only", "original_full_ai", "strict_dual_path",
            "decoupled_dual_path"] + [f"factor_{a}{e}{u}" for a, e, u in product(range(2), repeat=3)],
     "e3": ["original_full_ai"],
-    "e4": list(CONDITIONS),
+    "e4": [name for name in CONDITIONS if name not in E1_PAIRED[1:]],
     "e5": ["human_only", "attention_only", "evaluation_only", "strict_dual_path"],
     "e6": ["human_only", "attention_only", "evaluation_only", "original_full_ai", "strict_dual_path"],
 }
@@ -44,7 +51,6 @@ BOUNDS = {
 }
 PARAMETER_BOUNDS = {**BOUNDS, "confidence_override": (0, 1), "signal_noise_scale": (0, 10),
                     "ai_signal_scale": (0, 2), "target_strength": (0, 100)}
-LIVE_TYPES = {"openai_compatible", "deepseek", "minimax_openai", "minimax_anthropic"}
 
 
 def load_config(path):
@@ -56,8 +62,13 @@ def load_config(path):
             values[key] = value
         return values
 
-    with Path(path).open(encoding="utf-8") as handle:
+    path = Path(path)
+    with path.open(encoding="utf-8") as handle:
         config = json.load(handle, object_pairs_hook=unique_keys)
+    provider = config.get("provider", {})
+    if set(provider) == {"provider_type", "models_file"} and provider["provider_type"] == "multi":
+        with (path.parent / provider["models_file"]).open(encoding="utf-8") as handle:
+            config["provider"] = {"provider_type": "multi", **json.load(handle, object_pairs_hook=unique_keys)}
     validate_config(config)
     return config
 
@@ -88,18 +99,37 @@ def validate_config(config):
     if not isinstance(config, dict):
         raise ValueError("Configuration must be a JSON object")
     allowed = {"experiment", "data", "simulation", "sampling", "scenarios", "provider",
-               "calibration", "parameters", "logging", "analysis", "output", "replicates"}
+               "calibration", "parameters", "logging", "analysis", "output", "replicates",
+               "stage", "random_seeds", "budget", "signals", "signal_request_strategy"}
     unknown = set(config) - allowed
     if unknown:
         raise ValueError(f"Unknown top-level fields: {sorted(unknown)}")
     experiment = config.get("experiment", {})
     if not isinstance(experiment, dict) or set(experiment) - {
-        "id", "conditions", "model_label", "reference_manifest"
+        "id", "conditions", "model_label", "reference_manifest", "protocol"
     }:
         raise ValueError("Invalid experiment configuration fields")
     package = experiment.get("id")
     if package not in PACKAGES:
         raise ValueError("experiment.id must be e0 through e6")
+    if config.get("stage", "development") not in {"development", "pilot", "research"}:
+        raise ValueError("Invalid stage")
+    seeds = config.get("random_seeds", [config.get("simulation", {}).get("random_seed", 42)])
+    if (not isinstance(seeds, list) or not seeds or any(type(seed) is not int for seed in seeds)
+            or len(set(seeds)) != len(seeds)):
+        raise ValueError("random_seeds must contain unique integers")
+    from .token_budget import validate_budget
+    validate_budget(config.get("budget", {}))
+    signals = config.get("signals", {})
+    if not isinstance(signals, dict) or set(signals) - {"protocol", "destination"}:
+        raise ValueError("Invalid signals settings")
+    if signals:
+        from .signal_bank import PROTOCOLS
+        if signals.get("protocol", "fixed_temporal_sequence") not in PROTOCOLS:
+            raise ValueError("Invalid signals.protocol")
+    if config.get("signal_request_strategy", "legacy_all_signals") not in {
+            "legacy_all_signals", "required_signals_only", "shared_reference"}:
+        raise ValueError("Unknown signal request strategy")
     conditions = experiment.get("conditions", PACKAGES[package])
     if not isinstance(conditions, list) or not conditions or len(set(conditions)) != len(conditions):
         raise ValueError("conditions must be a nonempty list of unique names")
@@ -167,13 +197,18 @@ def validate_config(config):
                                "api_key_env", "timeout", "max_retries", "temperature", "confidence_override",
                                "generation_mode", "top_p", "max_tokens", "seed",
                                "requests_per_minute", "concurrency"}
-    allowed_provider_fields.add("context_mode")
+    live_fields = {"provider_type", "model_id", "base_url", "api_key_env", "timeout", "max_retries",
+                   "temperature", "generation_mode", "top_p", "max_tokens", "seed", "context_mode",
+                   "requests_per_minute", "concurrency", "capabilities", "reasoning_effort", "thinking",
+                   "allow_local_state"}
+    allowed_provider_fields |= live_fields | {"expected_model_id"}
     if set(provider) - allowed_provider_fields:
         raise ValueError("Unknown provider fields; credentials must be supplied through environment variables")
     per_type = {
         "rule": {"provider_type"},
         "mock": {"provider_type", "attention", "evaluation", "confidence", "confidence_override"},
-        "replay": {"provider_type", "path", "signal_source_id", "signal_trace_id", "confidence_override"},
+        "replay": {"provider_type", "path", "signal_source_id", "signal_trace_id", "confidence_override",
+                   "expected_model_id"},
         "openai_compatible": {"provider_type", "model_id", "base_url", "api_key_env", "timeout",
                               "max_retries", "temperature", "generation_mode", "top_p", "max_tokens", "seed",
                               "context_mode", "requests_per_minute", "concurrency"},
@@ -184,6 +219,7 @@ def validate_config(config):
         "minimax_anthropic": {"provider_type", "model_id", "base_url", "api_key_env", "context_mode",
                               "requests_per_minute", "concurrency"},
     }
+    per_type.update(dict.fromkeys(LIVE_TYPES, live_fields))
     unsupported = set(provider) - per_type[provider["provider_type"]]
     if unsupported:
         raise ValueError(f"Unsupported provider options: {sorted(unsupported)}")
@@ -206,8 +242,16 @@ def validate_config(config):
         if not all(isinstance(provider.get(key), str) and provider[key].strip()
                    for key in ("model_id", "base_url", "api_key_env")):
             raise ValueError("Live provider requires explicit model_id, base_url and api_key_env")
-        if provider.get("context_mode", "task_only") not in {"task_only", "synthetic_state"}:
+        if provider.get("context_mode", "task_only") not in {
+                "task_only", "synthetic_state", "synthetic_closed_loop", "local_closed_loop"}:
             raise ValueError("Invalid live provider context_mode")
+        if type(provider.get("allow_local_state", False)) is not bool:
+            raise ValueError("allow_local_state must be boolean")
+        capabilities = provider.get("capabilities", {})
+        if (not isinstance(capabilities, dict) or set(capabilities) - {
+                "response_format", "temperature", "top_p", "max_tokens", "seed", "reasoning_effort"}
+                or any(type(value) is not bool for value in capabilities.values())):
+            raise ValueError("Invalid capabilities")
         if type(provider.get("concurrency", 1)) is not int or provider.get("concurrency", 1) != 1:
             raise ValueError("The current experiment runner uses one request at a time")
         rpm = provider.get("requests_per_minute")
@@ -219,7 +263,7 @@ def validate_config(config):
         or not isinstance(simulation_rpm, (int, float)) or not math.isfinite(simulation_rpm)
         or simulation_rpm <= 0):
         raise ValueError("llm_requests_per_minute must be positive")
-    if provider.get("provider_type") == "openai_compatible":
+    if provider.get("provider_type") in LIVE_TYPES:
         if (not isinstance(provider.get("timeout", 60), (int, float)) or provider.get("timeout", 60) <= 0
                 or type(provider.get("max_retries", 2)) is not int or provider.get("max_retries", 2) < 0
                 or not isinstance(provider.get("temperature", .2), (int, float))
@@ -243,9 +287,13 @@ def validate_config(config):
         raise ValueError("Reference normalization requires corrected preprocessing")
     if type(data.get("synthetic", False)) is not bool:
         raise ValueError("data.synthetic must be boolean")
-    if (provider.get("context_mode", "task_only") == "synthetic_state"
-            and provider.get("provider_type") in LIVE_TYPES and not data.get("synthetic", False)):
-        raise ValueError("External subject-state context is restricted to explicitly synthetic datasets")
+    if provider.get("provider_type") in LIVE_TYPES:
+        check_context(provider, "synthetic" if data.get("synthetic") else "questionnaire")
+    if config.get("signal_request_strategy") == "shared_reference" and provider["provider_type"] != "replay":
+        raise ValueError("shared_reference requires Replay")
+    if config.get("signal_request_strategy") == "required_signals_only" and (
+            package in {"e1", "e2", "e3", "e4"} or config.get("calibration", {}).get("enabled")):
+        raise ValueError("This experiment requires a shared AI reference")
     if "subject_ids" in data and (not isinstance(data["subject_ids"], list) or not data["subject_ids"]
                                   or len(set(data["subject_ids"])) != len(data["subject_ids"])):
         raise ValueError("subject_ids must be a nonempty list of unique identifiers")
@@ -286,6 +334,8 @@ def validate_config(config):
         raise ValueError("Unknown calibration configuration field")
     if type(calibration.get("enabled", False)) is not bool:
         raise ValueError("calibration.enabled must be boolean")
+    if set(conditions) & CALIBRATED_CONDITIONS and not calibration.get("enabled"):
+        raise ValueError("Calibrated conditions require enabled calibration")
     if "target_strength" in parameters and (
         not calibration.get("enabled") or "target" in calibration
         or any(value <= 0 for value in parameter_values("target_strength", parameters["target_strength"]))
@@ -310,7 +360,7 @@ def validate_config(config):
             rounds = calibration.get("budget_rounds")
             if type(rounds) is not int or not 1 <= rounds <= simulation.get("max_rounds", 25):
                 raise ValueError("budget_rounds must be within the planned trajectory")
-            if any(name not in {"human_only", "attention_only", "evaluation_only"} for name in conditions):
+            if any(name not in {*E1_PAIRED, "attention_only", "evaluation_only"} for name in conditions):
                 raise ValueError("Cumulative matching is defined between single-path interventions")
         elif "budget_rounds" in calibration:
             raise ValueError("budget_rounds requires cumulative_valence_l2")
@@ -337,7 +387,7 @@ def validate_config(config):
         raise ValueError("output must be a path string")
     analysis = config.get("analysis", {})
     if not isinstance(analysis, dict) or set(analysis) - {
-        "equivalence_margin", "bootstrap_samples", "comparison_round", "include_extensions"
+        "equivalence_margin", "rounds_equivalence_margin", "bootstrap_samples", "comparison_round", "include_extensions"
     }:
         raise ValueError("Invalid analysis configuration fields")
     if "equivalence_margin" in analysis and (
@@ -345,6 +395,11 @@ def validate_config(config):
         or not math.isfinite(analysis["equivalence_margin"]) or analysis["equivalence_margin"] < 0
     ):
         raise ValueError("analysis.equivalence_margin must be nonnegative")
+    if "rounds_equivalence_margin" in analysis and (
+        type(analysis["rounds_equivalence_margin"]) not in (int, float)
+        or not math.isfinite(analysis["rounds_equivalence_margin"]) or analysis["rounds_equivalence_margin"] < 0
+    ):
+        raise ValueError("analysis.rounds_equivalence_margin must be nonnegative")
     if type(analysis.get("bootstrap_samples", 1000)) is not int or analysis.get("bootstrap_samples", 1000) < 1:
         raise ValueError("analysis.bootstrap_samples must be positive")
     if "comparison_round" in analysis and (
@@ -366,6 +421,21 @@ def condition_settings(name):
 
 def make_plan(config):
     validate_config(config)
+    if "random_seeds" in config:
+        plans = [make_plan({**{k: v for k, v in config.items() if k != "random_seeds"},
+                            "simulation": {**config.get("simulation", {}), "random_seed": seed}})
+                 for seed in config["random_seeds"]]
+        result = {**plans[0], "random_seeds": config["random_seeds"], "seed_plans": plans}
+        for key in ("estimated_trajectories", "max_simulation_rounds", "estimated_request_upper_bound"):
+            result[key] = sum(plan[key] for plan in plans)
+        result["token_budget"] = merge_budgets([plan["token_budget"] for plan in plans])
+        if "models" in result:
+            result["token_budget"]["by_model"] = {name: merge_budgets([plan["token_budget"]["by_model"][name]
+                for plan in plans]) for name in result["models"]}
+            result["models"] = {name: {**item, **{key: sum(plan["models"][name][key] for plan in plans)
+                for key in ("estimated_trajectories", "estimated_request_upper_bound")}}
+                for name, item in result["models"].items()}
+        return result
     if config["provider"]["provider_type"] == "multi":
         models = {name: {k: v for k, v in spec.items() if k != "enabled"}
                   for name, spec in config["provider"]["models"].items() if spec.get("enabled", True)}
@@ -374,12 +444,15 @@ def make_plan(config):
         plans = {name: make_plan({**config, "provider": spec}) for name, spec in models.items()}
         first = next(iter(plans.values())).copy()
         first["provider"] = "multi"
+        first["requires_live"] = any(item["requires_live"] for item in plans.values())
         first["models"] = {name: {"provider": item["provider"],
                                    "estimated_trajectories": item["estimated_trajectories"],
                                    "estimated_request_upper_bound": item["estimated_request_upper_bound"]}
                            for name, item in plans.items()}
         for key in ("estimated_trajectories", "max_simulation_rounds", "estimated_request_upper_bound"):
             first[key] = sum(item[key] for item in plans.values())
+        first["token_budget"] = merge_budgets([item["token_budget"] for item in plans.values()])
+        first["token_budget"]["by_model"] = {name: item["token_budget"] for name, item in plans.items()}
         return first
     names = sorted(config.get("parameters", {}))
     combinations = [dict(zip(names, values)) for values in
@@ -418,23 +491,53 @@ def make_plan(config):
     rounds = config.get("simulation", {}).get("max_rounds", 25)
     total_rounds = count * rounds
     live = config["provider"]["provider_type"] in LIVE_TYPES
-    simulation = config.get("simulation", {})
+    from .token_budget import estimate_budget
+    token_count = count
+    if config.get("signal_request_strategy") == "required_signals_only":
+        token_count = count // len(conditions) * sum(any(condition_settings(name)[:3]) for name in conditions)
+    budget = estimate_budget({"estimated_trajectories": token_count, "max_rounds_per_trajectory": rounds},
+                             config["provider"], config.get("budget", {}))
     return {"experiment": config["experiment"]["id"], "conditions": conditions, "parameter_combinations": combinations,
+            "stage": config.get("stage", "development"), "protocol": config["experiment"].get("protocol"),
             "subject_count": subjects, "sample_size": size, "batches": batches, "replicates": replicates,
             "scenarios": [item if isinstance(item, str) else item["id"] for item in config.get("scenarios", ["wellbeing_default"])], "estimated_trajectories": count,
             "max_rounds_per_trajectory": rounds, "max_simulation_rounds": total_rounds,
-            "estimated_request_upper_bound": count * rounds * (3 if (
-                config["provider"].get("generation_mode", "unified_call") == "split_calls"
-                if config["provider"]["provider_type"] == "openai_compatible" else
-                config.get("simulation", {}).get("llm_generation_mode", "split_calls") == "split_calls"
-            ) else 1) * ((1 + config["provider"].get("max_retries", 2))
-                         if config["provider"]["provider_type"] == "openai_compatible"
-                         else (1 + simulation.get("llm_max_retries", 3)) * 3) if live else 0,
+            "estimated_request_upper_bound": budget["maximum_planned_requests"], "token_budget": budget,
+            "requires_live": live,
             "provider": config["provider"]["provider_type"], "input_path": str(data_path),
             "historical_reference_manifest": reference_manifest,
             "historical_reproduction_gaps": (["historical configuration", "historical random seed",
-                "historical AI signal trace", "historical result artifacts"]
+                "historical AI signal trace", "historical result artifacts", "historical task matrix",
+                "historical preprocessing and stopping rule"]
                 if config["experiment"]["id"] == "e0" and not reference_manifest else []),
             "output_path": config.get("output", "outputs/research"),
             "resource_warning": ("Plan contains a large workload"
                                 if count > 10000 or total_rounds > 100000 else None)}
+
+
+def merge_budgets(budgets):
+    fields = ("expected_trajectories", "maximum_iterations", "expected_iterations", "estimated_requests",
+              "maximum_planned_requests", "estimated_input_tokens", "estimated_output_tokens",
+              "estimated_total_tokens", "maximum_planned_token_estimate")
+    return {**{name: sum(budget[name] for budget in budgets) for name in fields},
+            "upper_estimate_basis": "Configured assumptions; actual usage may differ",
+            "estimated_cost": sum(item["estimated_cost"] for item in budgets)
+                if all(item.get("estimated_cost") is not None for item in budgets) else None}
+
+
+def validate_historical_reference(reference, config, inputs):
+    from .research_data import digest
+    fields = {"data_sha256", "replay_sha256", "preprocessing", "scenarios", "simulation", "sampling",
+              "signal_source_id", "signal_trace_id", "results"}
+    if not isinstance(reference, dict) or not fields <= reference.keys():
+        raise ValueError("Historical reference must specify data, Replay, scenarios, preprocessing, simulation and results")
+    provider = config["provider"]
+    expected = {"data_sha256": inputs["data"], "replay_sha256": inputs.get("replay"),
+                "preprocessing": config["data"].get("mode", "corrected"),
+                "scenarios": config.get("scenarios", ["wellbeing_default"]), "simulation": config.get("simulation", {}),
+                "sampling": config.get("sampling", {}), "signal_source_id": provider.get("signal_source_id"),
+                "signal_trace_id": provider.get("signal_trace_id")}
+    if provider["provider_type"] != "replay" or any(digest(reference[key]) != digest(value) for key, value in expected.items()):
+        raise ValueError("Historical configuration or input hashes differ from the reference manifest")
+    if not reference["results"] or "random_seed" not in expected["simulation"] or "max_rounds" not in expected["simulation"]:
+        raise ValueError("Historical reference requires results and explicit seed and stopping horizon")
