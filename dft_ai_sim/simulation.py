@@ -147,6 +147,8 @@ def run_single_subject_simulation(
     extend_trajectory=False,
     validate_state=False,
     cancel_check=None,
+    resume_state=None,
+    checkpoint_callback=None,
 ) -> Tuple[Dict[str, object], List[Dict[str, object]], List[Dict[str, object]]]:
     """
     功能说明:
@@ -215,7 +217,23 @@ def run_single_subject_simulation(
     elif getattr(config, "fixed_initial_feedback", False):
         fixed_feedback = build_feedback_matrix(M0_h, U_t_h, config)
 
-    for round_t in range(1, int(config.max_rounds) + 1):
+    start_round = 1
+    if resume_state:
+        trajectory_logs, ai_logs, state = resume_state
+        last = trajectory_logs[-1]
+        W_t_h, M_t_h, U_t_h, P_t_h = (np.asarray(last[key], dtype=float) for key in
+                                      ("W_t_h", "M_t_h", "U_t_h", "P_t_h"))
+        m_history.extend(np.asarray(step["M_t_h"], dtype=float) for step in trajectory_logs)
+        ai_history.extend(np.asarray(step["M_t_ai"], dtype=float) for step in ai_logs)
+        final_reason, final_round = state["final_reason"], state["final_round"]
+        if state["final_preference"] is not None:
+            final_preference = np.asarray(state["final_preference"], dtype=float)
+        cumulative_strength = np.asarray(state["cumulative_strength"], dtype=float)
+        if rng is not None:
+            rng.bit_generator.state = state["rng_state"]
+        start_round = int(config.max_rounds) + 1 if state["done"] else last["round_t"] + 1
+
+    for round_t in range(start_round, int(config.max_rounds) + 1):
         if cancel_check is not None and cancel_check():
             final_reason = "user_cancelled"
             final_round = round_t - 1
@@ -376,8 +394,15 @@ def run_single_subject_simulation(
             final_reason = reason
             final_round = round_t
             final_preference = P_t1_h.copy()
-            if not extend_trajectory:
-                break
+        done = (decision_flag and not extend_trajectory) or round_t == int(config.max_rounds)
+        if checkpoint_callback is not None:
+            checkpoint_callback(trajectory_logs[-1], ai_logs[-1], {
+                "final_reason": final_reason, "final_round": final_round, "final_preference": final_preference,
+                "cumulative_strength": cumulative_strength.copy(), "done": done,
+                "rng_state": None if rng is None else rng.bit_generator.state,
+            })
+        if done:
+            break
 
     result_preference = P_t_h if final_preference is None else final_preference
     final_choice_idx = int(np.argmax(result_preference))

@@ -11,6 +11,7 @@ from decimal import Decimal
 from .config import SCENARIO_LIBRARY, SimulationConfig
 from .research_providers import LIVE_TYPES, check_context
 from .runtime_archive import archive_plan
+from .recovery import ROUND_BYTES, recovery_settings
 from .structured_signals import output_mode
 
 
@@ -55,7 +56,31 @@ PARAMETER_BOUNDS = {**BOUNDS, "confidence_override": (0, 1), "signal_noise_scale
                     "ai_signal_scale": (0, 2), "target_strength": (0, 100)}
 
 
-def load_config(path):
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def project_path(value):
+    return PROJECT_ROOT / Path(value)
+
+
+def resolve_paths(config):
+    for owner, keys in ((config, ("output",)), (config.get("data", {}), ("path", "normalization_path")),
+                        (config.get("experiment", {}), ("reference_manifest",)),
+                        (config.get("signals", {}), ("destination",)),
+                        (config.get("simulation", {}), ("stop_signal_file",))):
+        for key in keys:
+            if owner.get(key):
+                owner[key] = str(project_path(owner[key]))
+    def provider_paths(spec):
+        if spec.get("provider_type") == "replay" and spec.get("path"):
+            spec["path"] = str(project_path(spec["path"]))
+        for model in spec.get("models", {}).values():
+            provider_paths(model)
+    provider_paths(config.get("provider", {}))
+    return config
+
+
+def load_config(path, *, models_file=None, local_models=False):
     def unique_keys(pairs):
         values = {}
         for key, value in pairs:
@@ -64,15 +89,21 @@ def load_config(path):
             values[key] = value
         return values
 
-    path = Path(path)
+    path = project_path(path)
     with path.open(encoding="utf-8") as handle:
         config = json.load(handle, object_pairs_hook=unique_keys)
     provider = config.get("provider", {})
-    if set(provider) == {"provider_type", "models_file"} and provider["provider_type"] == "multi":
-        with (path.parent / provider["models_file"]).open(encoding="utf-8") as handle:
+    if models_file and provider.get("provider_type") != "multi":
+        raise ValueError("--models-file requires a multi-model experiment")
+    if provider.get("provider_type") == "multi" and (models_file or "models_file" in provider):
+        local = project_path("configs/models.local.json")
+        reference = provider.get("models_file", "")
+        chosen = (project_path(models_file) if models_file else local if local_models and local.is_file()
+                  and Path(reference).name == "models.research.example.json" else path.parent / reference)
+        with chosen.open(encoding="utf-8") as handle:
             config["provider"] = {"provider_type": "multi", **json.load(handle, object_pairs_hook=unique_keys)}
     validate_config(config)
-    return config
+    return resolve_paths(config) if local_models else config
 
 
 def parameter_values(name, spec):
@@ -102,7 +133,7 @@ def validate_config(config):
         raise ValueError("Configuration must be a JSON object")
     allowed = {"experiment", "data", "simulation", "sampling", "scenarios", "provider",
                "calibration", "parameters", "logging", "analysis", "output", "replicates",
-               "stage", "random_seeds", "budget", "signals", "signal_request_strategy", "archiving"}
+               "stage", "random_seeds", "budget", "signals", "signal_request_strategy", "archiving", "recovery"}
     unknown = set(config) - allowed
     if unknown:
         raise ValueError(f"Unknown top-level fields: {sorted(unknown)}")
@@ -123,6 +154,7 @@ def validate_config(config):
     from .token_budget import validate_budget
     validate_budget(config.get("budget", {}))
     archive_plan(config, 0, 0)
+    recovery_settings(config)
     signals = config.get("signals", {})
     if not isinstance(signals, dict) or set(signals) - {"protocol", "destination"}:
         raise ValueError("Invalid signals settings")
@@ -551,6 +583,8 @@ def make_plan(config):
                 "structured_output_mode": output_mode(config["provider"]) if live else None},
             "configured_budget": config.get("budget", {}),
             "archiving": archive_plan(config, total_rounds, budget["maximum_planned_requests"]),
+            "recovery": {**recovery_settings(config), "estimated_storage_bytes": rounds * ROUND_BYTES,
+                         "storage_basis": "One active trajectory at a time, before filesystem overhead"},
             "provider": config["provider"]["provider_type"], "input_path": str(data_path),
             "historical_reference_manifest": reference_manifest,
             "historical_reproduction_gaps": (["historical configuration", "historical random seed",

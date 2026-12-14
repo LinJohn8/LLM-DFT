@@ -43,6 +43,15 @@ def archive_plan(config, maximum_iterations, maximum_requests):
                               "note": "Planning approximation before filesystem overhead."}}
 
 
+def sync_directory(path):
+    if os.name != "nt":
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 def write_gzip_json(path, payload):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,6 +68,7 @@ def write_gzip_json(path, payload):
             raise
     try:
         os.replace(temporary, path)
+        sync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -80,7 +90,7 @@ class RequestArchive:
             return None
         with gzip.open(path, "rt", encoding="utf-8") as handle:
             event = json.load(handle)
-        if event.get("request_id") != pending["request_id"] or event.get("status") not in {"success", "failed"}:
+        if event.get("request_id") != pending["request_id"] or event.get("status") not in {"success", "failed", "request_outcome_unknown"}:
             raise ValueError("Archived request does not match its pending journal event")
         return {**{key: value for key, value in event.items() if key not in ARCHIVE_DETAILS},
                 "archive_path": relative.as_posix()}

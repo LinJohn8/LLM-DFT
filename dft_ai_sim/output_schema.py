@@ -14,13 +14,13 @@ REQUIRED_RESULT_FIELDS = {
 }
 VALID_STOP_REASONS = {
     "threshold_reached", "max_rounds_reached", "provider_failure",
-    "invalid_state", "invalid_configuration", "user_cancelled", "budget_exhausted",
+    "invalid_state", "invalid_configuration", "user_cancelled", "budget_exhausted", "request_outcome_unknown",
 }
 
 
 def validate_artifact(artifact):
     if not isinstance(artifact, dict) or artifact.get("status") not in {
-        "success", "failure", "cancelled", "calibration_unmatched", "budget_exhausted"
+        "success", "failure", "cancelled", "calibration_unmatched", "budget_exhausted", "request_outcome_unknown"
     }:
         raise ValueError("Artifact status is invalid")
     missing = REQUIRED_JOB_FIELDS - set(artifact.get("job", {}))
@@ -52,7 +52,7 @@ def validate_artifact(artifact):
         for signal in signals:
             if not {"A_t_ai", "M_t_ai", "Q_t_ai", "provider", "model", "mode"}.issubset(signal):
                 raise ValueError("Signal record is missing required source or signal fields")
-    elif status in {"failure", "cancelled", "budget_exhausted"}:
+    elif status in {"failure", "cancelled", "budget_exhausted", "request_outcome_unknown"}:
         if artifact.get("stop_reason") not in VALID_STOP_REASONS:
             raise ValueError("Failure artifact has invalid stop reason")
     elif not isinstance(artifact.get("calibration"), dict):

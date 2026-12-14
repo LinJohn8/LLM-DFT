@@ -2,6 +2,55 @@
 
 [Chinese README](readme-zh.md)
 
+## New computer setup
+
+Install Git and Python 3.11 through 3.13. On Linux, install the distribution's
+Python venv package if Python cannot bootstrap pip. Setup uses the package
+network or a local package cache to install the pinned dependencies.
+
+    git clone https://github.com/LinJohn8/LLM-DFT.git
+    cd LLM-DFT
+    ./setup.bat
+    ./configure_models.bat
+    ./start_research.bat
+
+On Linux or macOS, use sh setup.sh, sh start_research.sh setup configure-models,
+and sh start_research.sh. Setup creates .venv and preserves existing model
+configuration and credentials. Launchers also forward CLI arguments.
+
+### Plan, run and resume
+
+    ./start_research.bat config validate --config configs/experiments/pilot/e6.json
+    ./start_research.bat budget estimate --config configs/experiments/pilot/e6.json --model model_01
+    ./start_research.bat experiments run --config configs/experiments/examples/mock_capture.json --output outputs/mock-demo --execute --non-interactive
+    ./start_research.bat experiments status --output outputs/mock-demo
+    ./start_research.bat recovery plan --output outputs/mock-demo
+    ./start_research.bat recovery resume --output outputs/mock-demo --execute
+    ./start_research.bat usage summarize --output outputs/mock-demo
+
+Pilot and formal Live execution also require --allow-live. The launcher previews
+request counts, archive mode, checkpoint interval, storage and Token estimates.
+Planning and validation run offline. Use a new output directory for a different
+mathematical configuration or model. Resume with the same output directory and
+an updated budget after a budget stop. Use analyze or plot with --output to
+process actual results.
+
+### Checkpoints and migration
+
+Every archive mode persists active rounds under round_checkpoints/<job_id>/.
+Full runs save completed round state and signals in trajectories/ and observable
+provider replies under artifacts/llm_requests/. The run-level request_usage.jsonl
+records accepted signals, request states and Token usage. Ctrl+C or a .stop_run
+file in the run directory requests a stop. Remove the file before resuming.
+
+Stop the source process and copy the entire run directory and any referenced
+Signal Bank, data, normalization file and historical reference with identical
+bytes. Set credentials on the destination and keep a single writable copy of
+the run. Validate with recovery inspect --output RUN. Restore project-relative
+paths with recovery resume --output RUN --old-root ORIGINAL_CHECKOUT --execute,
+or use --config with a compatible configuration for paths outside the original
+checkout. See [recovery and troubleshooting](docs/research_extensions.md#checkpoints-and-portability).
+
 ## Research workflow
 
 The research CLI uses the original Decision Field Theory engine. Attention and
@@ -86,11 +135,13 @@ python -m unittest discover -s tests -v
 ### Five-model runtime
 
 The research template assigns model_01 through model_05 to Claude, GPT,
-DeepSeek, Grok and Qwen. Copy configs/models.research.example.json to the
-ignored configs/models.local.json and point your experiment's provider.models_file
-at it. Enter the model ID, version, endpoint and capabilities for each selected
-slot. Use environment variables for credentials. The local Qwen alternative
-is in configs/models.qwen-local.example.json.
+DeepSeek, Grok and Qwen. The wizard stores model IDs, endpoints, generation
+settings and declared output capabilities in configs/models.local.json. It
+stores credentials in .env. Research configurations referencing the example
+template automatically use the local file. --models-file takes priority.
+Choose the output mode supported by the selected model and verify it in a
+separate Pilot. For local Qwen, start a compatible inference service on literal
+loopback first. See configs/models.qwen-local.example.json.
 
     python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/stages/batch-plan.json
     python -m dft_ai_sim.cli experiments plan --config configs/experiments/pilot/e6.json --model model_01

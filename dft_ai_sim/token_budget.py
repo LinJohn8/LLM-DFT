@@ -103,6 +103,12 @@ class BudgetExhausted(RuntimeError):
         self.scope = scope
 
 
+class UnknownRequest(RuntimeError):
+    def __init__(self, request_id, policy):
+        super().__init__(f"Request outcome unknown: {request_id} ({policy})")
+        self.policy = policy
+
+
 def utc_timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -139,6 +145,8 @@ class RequestLedger:
         self.attempts = {}
         self.cache = {}
         self.reuse = {}
+        self.unknown_by_key = {}
+        self.unknown_policy = "stop_and_review"
         self.totals = Counter()
         self.by_model = defaultdict(Counter)
         self.by_experiment = defaultdict(Counter)
@@ -159,6 +167,12 @@ class RequestLedger:
         for event in list(self.attempts.values()):
             if event["status"] == "pending" and (completed := self.archive.recover(event)) is not None:
                 self.record(completed)
+
+    def mark_interrupted_requests(self):
+        for event in list(self.attempts.values()):
+            if event["status"] == "pending":
+                self.record({**event, "status": "request_outcome_unknown",
+                             "request_status": "request_outcome_unknown"})
 
     def __exit__(self, *_):
         if self._handle is not None:
@@ -182,6 +196,8 @@ class RequestLedger:
                 self._remember(event)
 
     def _update(self, event, sign):
+        if event["status"] == "reserved":
+            return
         for totals in (self.totals, self.by_model[event["model_label"]],
                        self.by_experiment[event.get("experiment_id", event.get("experiment"))]):
             totals["requests"] += sign
@@ -209,6 +225,8 @@ class RequestLedger:
         self._update(event, 1)
         self._next_attempt = max(self._next_attempt, attempt + 1)
         self._index_signal(event)
+        if event.get("cache_key") and event["status"] == "request_outcome_unknown":
+            self.unknown_by_key[event["cache_key"]] = event["request_id"]
 
     def note_reuse(self, context, source, kind):
         from .research_data import digest
@@ -237,12 +255,18 @@ class RequestLedger:
                     os.fsync(handle.fileno())
         self._remember(event)
 
-    def reserve(self, context, spec, signal_type, retry, *, input_floor=0):
+    def reserve(self, context, spec, signal_type, retry, *, input_floor=0, prepare=False):
+        if prepare and self.path:
+            from .recovery import check_disk
+            check_disk(self.path.parent)
         limits = self.settings
         model = context.get("model_label") or spec.get("model_label") or spec["model_id"]
         model_totals = self.by_model[model]
         model_limits = spec.get("token_budget", {})
         strict = limits.get("strict") or model_limits.get("strict")
+        cache_key = context.get("cache_key")
+        if cache_key in self.unknown_by_key and self.unknown_policy != "retry_with_unknown_usage_record":
+            raise UnknownRequest(self.unknown_by_key[cache_key], self.unknown_policy)
         if strict and "max_tokens" not in spec:
             raise BudgetExhausted("Strict budget requires an output cap", "model")
         if strict and model_totals["unknown_usage"]:
@@ -267,6 +291,7 @@ class RequestLedger:
                 raise BudgetExhausted(limit, scope)
         wait_for_rate_limit("research_global_budget", limits.get("requests_per_minute"))
         attempt = self._next_attempt
+        status = "reserved" if prepare else "pending"
         event = {**context, "schema_version": 2, "run_id": self.run_id, "request_id": f"{self.run_id}-{attempt}",
                  "attempt": attempt, "attempt_id": retry + 1, "request_timestamp": utc_timestamp(),
                  "experiment_id": context.get("experiment_id", context.get("experiment")),
@@ -275,15 +300,21 @@ class RequestLedger:
                  "deployment_mode": spec.get("deployment_mode", "cloud"),
                  "pricing": {key: estimates[key] for key in RATES | {"currency"}
                              if key != "requests_per_minute" and key in estimates},
-                 "generation_mode": spec.get("generation_mode", "unified_call"), "request_status": "pending",
+                 "generation_mode": spec.get("generation_mode", "unified_call"), "request_status": status,
                  "signal_type": signal_type, "retry_count": int(retry > 0), "request_count": 1,
-                 "status": "pending", "reservation": reserved, **normalize_usage(None)}
+                 "status": status, "reservation": reserved, **normalize_usage(None)}
         self.record(event)
         return event, time.monotonic()
 
-    def complete(self, reservation, usage, error=None, accepted_signal=None, details=None):
+    def dispatch(self, reservation):
+        event, _ = reservation
+        event = {**event, "status": "pending", "request_status": "pending", "dispatch_timestamp": utc_timestamp()}
+        self.record(event)
+        return event, time.monotonic()
+
+    def complete(self, reservation, usage, error=None, accepted_signal=None, details=None, unknown=False):
         event, started = reservation
-        status = "failed" if error else "success"
+        status = "request_outcome_unknown" if unknown else "failed" if error else "success"
         latency = time.monotonic() - started
         codes = (details or {}).get("validation_errors") or []
         error_type = (codes[0] if codes else getattr(error, "code", type(error).__name__)) if error else None
@@ -314,7 +345,7 @@ class RequestLedger:
         seed = checkpoint.pop("random_seed", None)
         def keep(row):
             return (model is None or row.get("model_label") == model) and (seed is None or row.get("random_seed") == seed)
-        rows = [row for row in self.attempts.values() if keep(row)]
+        rows = [row for row in self.attempts.values() if keep(row) and row["status"] != "reserved"]
         total = write_usage_reports(output, rows, [row for row in self.reuse.values() if keep(row)])
         atomic_json(output / "budget_plan.json", plan)
         atomic_json(output / "budget_actual.json", {**total, **checkpoint,

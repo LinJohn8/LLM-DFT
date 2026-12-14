@@ -28,6 +28,8 @@ venv/
 *.gguf
 *.safetensors
 /configs/models.local.json
+/migrations/
+*.local.json
 
 # Local project notes
 project_framework.md

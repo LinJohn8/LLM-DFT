@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import tempfile
 
 import numpy as np
@@ -14,15 +15,16 @@ import pandas as pd
 
 from .config import SCENARIO_LIBRARY, SimulationConfig
 from .dynamics import build_comparison_matrix
-from .experiment_config import CALIBRATED_CONDITIONS, E1_PAIRED, LIVE_TYPES, condition_settings, make_plan
+from .experiment_config import CALIBRATED_CONDITIONS, E1_PAIRED, LIVE_TYPES, condition_settings, make_plan, project_path
 from .interventions import InterventionInput, calibrate, initial_perturbations
 from .mapping import (build_initial_attention, build_initial_evaluation, build_initial_preference,
                       build_initial_uncertainty, map_row_to_attribute_profile)
 from .mechanical_baseline import evaluation_metrics, fixed_reference_solution, replay_evaluation
 from .research_data import canonical, digest, preprocess_for_research, random_stream, sample_batches
-from .research_providers import SignalProviderError, create_provider, set_request_context, UnusedSignals
-from .token_budget import BudgetExhausted, RequestLedger, request_lock
-from .runtime_archive import RequestArchive
+from .research_providers import SignalProviderError, create_provider, preflight_models, set_request_context, UnusedSignals
+from .token_budget import BudgetExhausted, RequestLedger, UnknownRequest, request_lock
+from .runtime_archive import RequestArchive, sync_directory
+from .recovery import RoundJournal, check_disk, recovery_settings
 from .output_schema import validate_artifact, validate_manifest
 from .simulation import compute_prior_certainty_score, run_single_subject_simulation
 from .scenarios import conflict_metrics, resolve_scenario
@@ -48,10 +50,12 @@ def atomic_json(path, value):
             handle.flush()
             os.fsync(handle.fileno())
         except BaseException:
+            handle.close()
             temporary.unlink(missing_ok=True)
             raise
     try:
         os.replace(temporary, path)
+        sync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -120,12 +124,12 @@ def _mechanical(trajectory, simulation):
     fixed_w = np.asarray(trajectory[0]["W0_h"])
     first_reference = np.asarray(trajectory[0]["M_t_ai"])
     dynamic_weights = [step["W_for_evaluation"] for step in trajectory]
-    references = [step["M_t_ai"] for step in trajectory]
+    references = [np.asarray(step["M_t_ai"]) for step in trajectory]
     b1 = list(replay_evaluation(initial, [fixed_w] * len(trajectory), [first_reference] * len(trajectory), simulation))
     b2 = list(replay_evaluation(initial, dynamic_weights, references, simulation))
     output = []
     for index, step in enumerate(trajectory):
-        matrices = {"b0": initial, "b1": b1[index], "b2": b2[index], "b3": step["M_t_h"]}
+        matrices = {"b0": initial, "b1": b1[index], "b2": b2[index], "b3": np.asarray(step["M_t_h"])}
         analytic = fixed_reference_solution(initial, first_reference, fixed_w, simulation.beta_0, index + 1)
         output.append({"round_t": step["round_t"], "counterfactual_extension": step.get(
                            "counterfactual_extension", False), "stop_reason": step.get("stop_reason"),
@@ -133,7 +137,7 @@ def _mechanical(trajectory, simulation):
                        "b1_analytic_error_l2": float(np.linalg.norm(b1[index] - analytic)),
                        "b2_matches_b3": bool(np.allclose(b2[index], step["M_t_h"])),
                        **{f"metrics_{name}": evaluation_metrics(
-                           initial, matrix, step["M_t_ai"], fixed_w,
+                           initial, matrix, references[index], fixed_w,
                            choice=step["option_names"].index(step["winner_option"]) if name == "b3" else None,
                        ) for name, matrix in matrices.items()}})
     return output
@@ -189,18 +193,35 @@ def sample_subjects(config, data, seed):
         strata=sampling.get("strata", "prior_group"))
 
 
+def scientific_config(config):
+    def provider(spec):
+        return {key: {name: provider(model) for name, model in item.items()} if key == "models" else item
+                for key, item in spec.items() if key not in {"token_budget", "path", "api_key_env"}}
+    return {**{key: value for key, value in config.items() if key not in {"budget", "provider", "recovery", "output"}},
+            "provider": provider(config["provider"]),
+            "simulation": {key: value for key, value in config.get("simulation", {}).items() if key != "stop_signal_file"},
+            "data": {key: value for key, value in config["data"].items() if key not in {"path", "normalization_path"}},
+            "experiment": {key: value for key, value in config["experiment"].items() if key != "reference_manifest"}}
+
+
+def recovery_engine_signature():
+    root = Path(__file__).parent
+    sources = [root / name for name in ("simulation.py", "dynamics.py", "mapping.py", "interventions.py",
+                                       "research_providers.py", "research_data.py", "structured_signals.py")]
+    sources.extend(sorted((root / "prompts").glob("*.md")))
+    return digest({"numpy": np.__version__, "pandas": pd.__version__,
+                   "sources": {path.name: path.read_text(encoding="utf-8") for path in sources}})
+
+
 def run_experiment(config, *, execute=False, allow_live=False, resume=False, _ledger=None):
     plan = make_plan(config)
     if not execute:
         raise PermissionError("Execution requires --execute")
     if plan.get("requires_live") and not allow_live:
         raise PermissionError("Live requests require --allow-live")
+    if plan.get("requires_live") and _ledger is None:
+        preflight_models(config)
     if plan.get("requires_live") and config.get("stage") in {"pilot", "research"}:
-        specs = config["provider"].get("models", {"single": config["provider"]})
-        for spec in specs.values():
-            if spec.get("enabled", True) and spec["provider_type"] in LIVE_TYPES and (
-                    spec["model_id"].startswith("configure-model") or ".invalid" in spec["base_url"]):
-                raise ValueError("Replace placeholder model IDs and endpoints before execution")
         budget = config.get("budget", {})
         if not {"max_global_requests", "max_global_tokens"} <= budget.keys():
             raise ValueError("Live pilot and research execution require global request and token limits")
@@ -210,14 +231,35 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
         with request_lock(root / ".request.lock"):
             if ledger_path.exists() and not resume:
                 raise FileExistsError("Request ledger already exists. Use --resume")
+            run_file = root / "run_configuration.json"
+            prior = json.loads(run_file.read_text(encoding="utf-8")) if run_file.exists() else {}
+            engine = recovery_engine_signature()
+            if prior.get("engine_signature", engine) != engine:
+                raise ValueError("Resume requires the original engine, prompt and dependency versions")
+            if prior and scientific_config(prior["configuration"]) != scientific_config(config):
+                raise ValueError("Cannot resume with changed mathematical or model configuration")
+            check_disk(root, 0 if prior else plan["archiving"]["estimated_storage_bytes"] + plan["recovery"]["estimated_storage_bytes"])
             with RequestLedger(ledger_path, config.get("budget"),
                                archive=RequestArchive(root, plan["archiving"]["mode"])) as ledger:
                 ledger.recover_archived_requests()
+                ledger.mark_interrupted_requests()
+                ledger.unknown_policy = recovery_settings(config)["unknown_request_policy"]
                 run_id_path = root / "run_id.json"
                 if resume and run_id_path.exists():
                     ledger.run_id = json.loads(run_id_path.read_text(encoding="utf-8"))["run_id"]
                 if not run_id_path.exists():
                     atomic_json(run_id_path, {"run_id": ledger.run_id})
+                ledger.progress_root = root
+                ledger.total_jobs = plan["estimated_trajectories"]
+                ledger.completed_jobs = sum(1 for path in root.glob("**/trajectories/*.json")
+                                            if json.loads(path.read_text(encoding="utf-8")).get("status") == "success") if resume else 0
+                previous_changes = prior.get("changes", [])
+                operational = {key: config.get(key) for key in ("budget", "recovery", "output")}
+                if prior and prior.get("operational") != operational:
+                    from .token_budget import utc_timestamp
+                    previous_changes.append({"timestamp": utc_timestamp(), "previous": prior.get("operational"), "current": operational})
+                atomic_json(run_file, {"configuration": config, "trajectories": ledger.total_jobs,
+                                       "changes": previous_changes, "operational": operational, "engine_signature": engine})
                 return run_experiment(config, execute=True, allow_live=allow_live, resume=resume, _ledger=ledger)
     if config.get("stage") == "research" and plan["experiment"] == "e0" and not config["experiment"].get("reference_manifest"):
         raise ValueError("Historical E0 requires a verified reference manifest")
@@ -229,7 +271,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
             child["output"] = str(Path(plan["output_path"]) / f"seed_{seed}")
             children[str(seed)] = run_experiment(child, execute=True, allow_live=allow_live,
                 resume=resume and Path(child["output"]).exists(), _ledger=_ledger)
-            if children[str(seed)].get("budget_scope") == "global" or (
+            if children[str(seed)].get("stop_reason") in {"user_cancelled", "interrupted", "request_outcome_unknown"} or children[str(seed)].get("budget_scope") == "global" or (
                     plan["provider"] != "multi" and children[str(seed)].get("stop_reason") == "budget_exhausted"):
                 break
         return _report_children(plan, _ledger, "seeds", children)
@@ -247,7 +289,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                             "experiment": {**config["experiment"], "model_label": name}}
             results[name] = run_experiment(model_config, execute=True, allow_live=allow_live,
                 resume=resume and model_output.exists(), _ledger=_ledger)
-            if results[name].get("budget_scope") == "global":
+            if results[name].get("budget_scope") == "global" or results[name].get("stop_reason") in {"user_cancelled", "interrupted", "request_outcome_unknown"}:
                 break
         return _report_children(plan, _ledger, "models", results)
     if plan["provider"] in LIVE_TYPES and not allow_live:
@@ -268,22 +310,18 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
         if config.get("stage") == "research":
             from .experiment_config import validate_historical_reference
             validate_historical_reference(historical_reference, config, inputs)
-    def scientific(config):
-        return {**{key: value for key, value in config.items() if key not in {"budget", "provider"}},
-                "provider": {key: value for key, value in config["provider"].items() if key != "token_budget"}}
-    scientific_config = scientific(config)
-    identity = digest({"configuration": scientific_config, "inputs": inputs})
+    scientific = scientific_config(config)
+    identity = digest({"configuration": scientific, "inputs": inputs})
     manifest_path = output / "manifest.json"
+    previous = None
     if manifest_path.exists():
         previous = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not resume:
             raise FileExistsError("Output already exists. Use --resume for the same configuration")
-        previous_configuration = scientific(previous["configuration"])
-        if previous["inputs"] != inputs or previous_configuration != scientific_config:
+        previous_configuration = scientific_config(previous["configuration"])
+        if previous["inputs"] != inputs or previous_configuration != scientific:
             raise ValueError("Cannot resume with changed configuration or input data")
         identity = previous["configuration_hash"]
-    elif resume:
-        raise FileNotFoundError("Cannot resume without a manifest")
     data, data_audit = prepare_subjects(config, plan["input_path"], input_hash, reference_path)
     seed = config.get("simulation", {}).get("random_seed", 42)
     batches, sampling_audit = sample_subjects(config, data, seed)
@@ -312,6 +350,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
     completed, failed, skipped, cancelled = 0, 0, 0, 0
     sim_defaults = config.get("simulation", {})
     archive_mode = plan["archiving"]["mode"]
+    recovery = recovery_settings(config)
     for scenario_name in plan["scenarios"]:
         scenario = scenarios[scenario_name]
         scenario_hash = task_hash(scenario)
@@ -395,11 +434,22 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                                 "replicate_id": replicate,
                                 "seed": seed,
                             }) if shared_schedule else None
-                            path = output / "trajectories" / (digest(job) + ".json")
+                            if shared_schedule and previous is not None:
+                                previous_provider = previous["configuration"]["provider"]
+                                job["signal_schedule_id"] = digest({**{key: job[key] for key in ("scenario_id", "subject_id", "sampling_batch", "replicate_id")},
+                                    "provider": {key: value for key, value in previous_provider.items() if key != "confidence_override"},
+                                    "input_hash": input_hash, "seed": seed})
+                            job_id = digest(job)
+                            path = output / "trajectories" / (job_id + ".json")
                             if path.exists() and resume:
                                 existing = json.loads(path.read_text(encoding="utf-8"))
                                 if existing.get("status") == "success":
+                                    if existing.get("configuration_hash") != identity:
+                                        raise ValueError("Completed result has a different configuration hash")
                                     skipped += 1
+                                    continue
+                                if existing.get("status") == "failure" and not recovery["retry_failed"]:
+                                    failed += 1
                                     continue
                             if setup_error is not None:
                                 provider_details = {}
@@ -444,6 +494,36 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                                     partial.append({"state": step, "signal": signal})
                                 elif archive_mode == "signals_only":
                                     partial.append({"signal": signal})
+                            journal = RoundJournal(output / "round_checkpoints" / job_id, {
+                                "job_id": job_id, "run_id": _ledger.run_id, "configuration_hash": identity,
+                                "experiment_id": plan["experiment"], "job": job.copy(),
+                                "lambda_h": current.lambda_h, "beta_0": current.beta_0,
+                                "mechanisms": [a, e, u], "coupling_mode": coupling,
+                                "feedback_mode": current.feedback_mode, "uncertainty_mode": current.uncertainty_mode,
+                            }, recovery["checkpoint_interval_rounds"])
+                            restored = journal.load() if resume else None
+                            if journal.damaged_tail:
+                                from .token_budget import utc_timestamp
+                                (journal.path / journal.damaged_tail).rename(journal.path / (journal.damaged_tail + ".damaged"))
+                                atomic_json(journal.path / "recovery_event.json", {"timestamp": utc_timestamp(),
+                                    "damaged_tail": journal.damaged_tail, "last_completed_round": journal.last})
+                            def progress(status):
+                                from .token_budget import utc_timestamp
+                                atomic_json(_ledger.progress_root / "progress.json", {
+                                    "status": status, "job_id": job_id, "job": journal.identity["job"],
+                                    "run_id": _ledger.run_id, "timestamp": utc_timestamp(),
+                                    "last_completed_round": journal.last, "maximum_rounds": current.max_rounds,
+                                    "completed_trajectories": _ledger.completed_jobs, "total_trajectories": _ledger.total_jobs,
+                                    "usage": dict(_ledger.totals)})
+                            def commit_round(step, signal, engine):
+                                last = journal.last
+                                journal.stage(step, signal, engine)
+                                if last != journal.last:
+                                    progress("running")
+                            def check_stop():
+                                check_disk(_ledger.progress_root)
+                                return (_ledger.progress_root / ".stop_run").exists() or project_path(current.stop_signal_file).is_file()
+                            progress("running")
                             try:
                                 skip_signals = config.get("signal_request_strategy") == "required_signals_only" and not (a or e or u)
                                 set_request_context(provider, {**job, "experiment": plan["experiment"]})
@@ -451,7 +531,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                                     row, scenario, current, output, UnusedSignals(scenario) if skip_signals else provider,
                                     paired_noise=None if plan["experiment"] == "e0" else noise,
                                     round_observer=observe, validate_state=True,
-                                    cancel_check=lambda: Path(current.stop_signal_file).exists(),
+                                    cancel_check=check_stop, resume_state=restored, checkpoint_callback=commit_round,
                                     intervention_diagnostics=bool(archive_mode == "full" or calibration_result or config.get(
                                         "logging", {}).get("intervention_diagnostics", False)),
                                     extend_trajectory=bool(calibration_config.get("budget_rounds") or config.get(
@@ -464,8 +544,9 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                                 } for signal in signals])
                                 source_type = provider_spec["provider_type"]
                                 if source_type in {"mock", "replay"}:
+                                    trace_spec = previous["configuration"]["provider"] if previous is not None else provider_spec
                                     job["signal_trace_id"] = digest({
-                                        "source": {k: v for k, v in provider_spec.items() if k != "confidence_override"},
+                                        "source": {k: v for k, v in trace_spec.items() if k != "confidence_override"},
                                         "replay_digest": inputs.get("replay"),
                                     })
                                 else:
@@ -494,11 +575,14 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                                     observed_rounds=sum(not step.get("counterfactual_extension", False) for step in trajectory),
                                     censored=result["decision_reason"] == "max_rounds_reached")
                                 if result["decision_reason"] == "user_cancelled":
+                                    journal.flush()
                                     atomic_json(path, {"job": job, "configuration_hash": identity,
                                                        "status": "cancelled", "stop_reason": "user_cancelled",
                                                        "result": result, "partial_rounds": partial})
                                     cancelled += 1
-                                    continue
+                                    progress("cancelled")
+                                    return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
+                                        stop_reason="user_cancelled", model_label=config["experiment"].get("model_label"), random_seed=seed)
                                 mechanical = _mechanical(trajectory, current) if plan["experiment"] == "e3" else None
                                 artifact = {"job": job, "configuration_hash": identity, "status": "success",
                                             "result": result, "calibration": calibration_result, "mechanical": mechanical}
@@ -535,14 +619,37 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                                 validate_artifact(artifact)
                                 atomic_json(path, artifact)
                                 completed += 1
+                                _ledger.completed_jobs += 1
+                                progress("completed")
+                                shutil.rmtree(journal.path, ignore_errors=True)
+                            except KeyboardInterrupt:
+                                journal.flush()
+                                progress("interrupted")
+                                return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
+                                    stop_reason="interrupted", model_label=config["experiment"].get("model_label"), random_seed=seed)
                             except BudgetExhausted as exc:
+                                journal.flush()
+                                progress("budget_exhausted")
                                 atomic_json(path, {"job": job, "configuration_hash": identity,
                                     "status": "budget_exhausted", "stop_reason": "budget_exhausted",
                                     "budget_reason": str(exc), "budget_scope": exc.scope, "partial_rounds": partial})
                                 return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
                                                    stop_reason="budget_exhausted", budget_scope=exc.scope,
                                                    model_label=config["experiment"].get("model_label"), random_seed=seed)
+                            except UnknownRequest as exc:
+                                journal.flush()
+                                progress("request_outcome_unknown")
+                                atomic_json(path, {"job": job, "configuration_hash": identity,
+                                    "status": "request_outcome_unknown", "stop_reason": "request_outcome_unknown", "reason": str(exc)})
+                                if exc.policy != "skip_affected_trajectory":
+                                    return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
+                                        stop_reason="request_outcome_unknown", model_label=config["experiment"].get("model_label"), random_seed=seed)
+                                failed += 1
+                            except OSError:
+                                raise
                             except Exception as exc:
+                                journal.flush()
+                                progress("failed")
                                 provider_details = {}
                                 if isinstance(exc, SignalProviderError):
                                     provider_details = {"provider_error_type": exc.provider_error_type,
@@ -563,9 +670,11 @@ def _report_children(plan, ledger, name, children):
     result = {key: sum(child.get(key, 0) for child in children.values())
               for key in ("completed", "failed", "skipped", "cancelled")}
     stopped = any(child.get("stop_reason") == "budget_exhausted" for child in children.values())
+    stop = next((child["stop_reason"] for child in children.values() if child.get("stop_reason") in
+                 {"user_cancelled", "interrupted", "request_outcome_unknown"}), None)
     scope = "global" if any(child.get("budget_scope") == "global" for child in children.values()) else "model" if stopped else None
     return {name: children, **_report_run(Path(plan["output_path"]), plan, ledger, **result,
-            stop_reason="budget_exhausted" if stopped else None, budget_scope=scope,
+            stop_reason=stop or ("budget_exhausted" if stopped else None), budget_scope=scope,
             random_seed=plan.get("random_seed") if name == "models" else None)}
 
 

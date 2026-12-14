@@ -158,6 +158,59 @@ budget. The following Live commands require your configured model and endpoint.
 
 ### Archive and accounting
 
+#### Checkpoints and portability
+
+The research CLI writes a compressed, checksum-chained batch for each committed
+round by default. Each batch stores round state, applied signals and terminal
+bookkeeping. The loader rebuilds the evaluation and AI history and restores
+the legacy NumPy generator where used. Other research runs derive process
+noise from the original seed, subject, task, batch, replicate and round. The
+journal survives all archive modes and is reclaimed after the trajectory
+artifact commits. A damaged final batch is set aside on resume. Damage in an
+interior batch, an incompatible job identity or different input bytes stops
+recovery. A run predating round checkpoints can rebuild an incomplete
+trajectory using its saved request cache.
+
+Configure recovery.checkpoint_interval_rounds to 1, 5 or 10, for example.
+An abrupt exit can require recomputing up to that many uncommitted rounds.
+Saved replies are reused. recovery.retry_failed controls retries of failed
+trajectories. Budget and recovery setting changes are recorded in
+run_configuration.json. A different model, task, mathematical setting or
+input requires a distinct run directory. Keep the original code and pinned
+dependency versions when moving a partially completed run.
+
+The request journal records a reservation before dispatch and a pending event
+before transport. A pending event without a durable reply becomes
+request_outcome_unknown. The default stop_and_review policy stops when the
+affected request is needed. skip_affected_trajectory records the failure and
+continues. retry_with_unknown_usage_record retains the unknown occurrence and
+allows an explicitly authorized new attempt if the budget permits. A hard
+Token limit can still stop the run when prior usage is unknown. The dispatch
+marker precedes transport, so it cannot establish whether a vendor received
+the request or whether it charged for it.
+
+Copy the entire run while stopped, including the manifests, run ID,
+run_configuration.json, round_checkpoints, trajectories, request_usage.jsonl
+and artifacts. Copy every referenced bank and its capture ledger and metadata
+if capture itself is being resumed. Copy the exact input and normalization
+files and any historical reference or replay prerequisites. Files under the
+original checkout can be remapped using --old-root. Provide a compatible
+local --config for paths outside that checkout. Each computer has its own
+.venv, .env and credential provisioning. Coordinate which copy may write.
+
+**Troubleshooting**
+
+| Symptom | Action |
+| --- | --- |
+| Wrong Python, missing ensurepip, install error or NumPy without trapezoid | Install supported Python with venv support, rerun setup and use the launcher Python. |
+| Missing key or endpoint | Enable a configured slot, supply its environment variable and verify HTTPS or literal loopback. |
+| JSON mode rejected | Use an explicitly supported mode and validate the setting in a separate Pilot. |
+| Low disk space | Free space or move the complete run and dependencies before resuming. |
+| Corrupt checkpoint | Inspect the surviving prefix, then resume. Restore an intact copy for interior corruption. |
+| Configuration mismatch | Verify the dataset and provider settings and use a new output directory for a different experimental identity. |
+| Unknown request | Check provider records and choose an explicit recovery policy. |
+| Budget exhausted | Review actual and unknown usage, update the relevant limit and resume with the compatible configuration. |
+
 Each run owns request_usage.jsonl, run_id.json, checkpoint.json and per-seed or
 per-model directories where applicable. Full mode writes per-attempt gzip files
 under artifacts/llm_requests and per-trajectory AI and DFT round states under

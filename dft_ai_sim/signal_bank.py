@@ -48,6 +48,21 @@ def read_bank(path):
     return records
 
 
+def repair_incomplete_tail(path):
+    with Path(path).open("r+b") as handle:
+        while line := handle.readline():
+            if line.endswith(b"\n"):
+                continue
+            try:
+                json.loads(line)
+            except (ValueError, UnicodeError):
+                handle.truncate(handle.tell() - len(line))
+            else:
+                handle.write(b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
 def inspect_bank(path):
     from .experiment_runner import file_hash
     records = read_bank(path)
@@ -207,12 +222,8 @@ def capture(config, *, execute=False, allow_live=False, resume=False):
     destination = Path(settings["destination"])
     protocol = plan["capture_protocol"]
     if plan["requires_live"]:
-        specs = config["provider"].get("models", {"single": config["provider"]})
-        from .research_providers import LIVE_TYPES
-        for spec in specs.values():
-            if spec.get("enabled", True) and spec["provider_type"] in LIVE_TYPES and (
-                    spec["model_id"].startswith("configure-model") or ".invalid" in spec["base_url"]):
-                raise ValueError("Replace placeholder model IDs and endpoints before capture")
+        from .research_providers import preflight_models
+        preflight_models(config)
         if not {"max_global_requests", "max_global_tokens"} <= config.get("budget", {}).keys():
             raise ValueError("Live capture requires global request and token limits")
     with request_lock(destination.with_suffix(destination.suffix + ".lock")):
@@ -241,6 +252,9 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
     with RequestLedger(journal, config.get("budget"),
                        archive=RequestArchive(destination.parent, plan["archiving"]["mode"])) as ledger:
         ledger.recover_archived_requests()
+        from .recovery import recovery_settings
+        ledger.mark_interrupted_requests()
+        ledger.unknown_policy = recovery_settings(config)["unknown_request_policy"]
         from .experiment_runner import atomic_json
         identity_path = destination.with_suffix(destination.suffix + ".run.json")
         if not identity_path.exists():
@@ -256,7 +270,7 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
                 path = destination.with_name(f"{destination.stem}-{digest(name)[:12]}{destination.suffix}")
                 models[name] = _capture_fixed({**config, "provider": {k: v for k, v in spec.items() if k != "enabled"}},
                     plan, path, protocol, name, ledger, resume, allow_live, coverage)
-                if models[name].get("budget_scope") == "global":
+                if models[name].get("budget_scope") == "global" or models[name].get("stop_reason") in {"request_outcome_unknown", "interrupted"}:
                     break
         ledger.write_reports(destination.with_suffix(destination.suffix + ".budget"), plan["capture_budget"])
         return {"models": models, "stop_reason": next((item["stop_reason"] for item in models.values()
@@ -266,9 +280,9 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
 def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, allow_live, coverage):
     from dataclasses import replace
     from .config import SimulationConfig
-    from .experiment_runner import _provider, atomic_json, initial_provider_state
+    from .experiment_runner import _provider, atomic_json, initial_provider_state, scientific_config
     from .research_providers import set_request_context, SignalProviderError
-    from .token_budget import BudgetExhausted
+    from .token_budget import BudgetExhausted, UnknownRequest
     if destination.exists() and not resume:
         raise FileExistsError("Signal Bank already exists. Use --resume")
     data, scenarios, manifest = coverage
@@ -281,9 +295,17 @@ def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, a
         raise ValueError("Replay already provides reusable signals")
     source = digest({"provider": spec, "label": label, "protocol": protocol})
     trace = digest({"source": source, "coverage": manifest,
-                    "config": {key: value for key, value in config.items() if key != "budget"},
+                    "config": {key: value for key, value in scientific_config(config).items() if key != "signals"},
                     "prompt_version": "research_v2"})
+    if resume and destination.exists():
+        repair_incomplete_tail(destination)
     cached = read_bank(destination) if destination.exists() else {}
+    if cached and any(key[3:] != (source, trace) for key in cached):
+        previous = digest({"source": source, "coverage": manifest,
+                           "config": {key: value for key, value in config.items() if key != "budget"},
+                           "prompt_version": "research_v2"})
+        if all(key[3:] == (source, previous) for key in cached):
+            trace = previous
     if any(key[3:] != (source, trace) for key in cached):
         raise ValueError("Cannot resume with different signal capture inputs or generation settings")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -323,8 +345,9 @@ def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, a
                             if protocol == "constant_reference":
                                 fixed = entry
                         _write_record(handle, entry)
-    except (BudgetExhausted, SignalProviderError) as exc:
-        reason = "budget_exhausted" if isinstance(exc, BudgetExhausted) else "provider_failure"
+    except (BudgetExhausted, SignalProviderError, UnknownRequest, KeyboardInterrupt) as exc:
+        reason = ("budget_exhausted" if isinstance(exc, BudgetExhausted) else "request_outcome_unknown"
+                  if isinstance(exc, UnknownRequest) else "interrupted" if isinstance(exc, KeyboardInterrupt) else "provider_failure")
         count = len(read_bank(destination))
         atomic_json(destination.with_suffix(destination.suffix + ".checkpoint.json"),
                     {**metadata, "stop_reason": reason, "reason": str(exc),

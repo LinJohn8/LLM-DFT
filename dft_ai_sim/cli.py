@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from .experiment_config import PACKAGES, load_config, make_plan
+from .experiment_config import PACKAGES, load_config, make_plan, project_path
 
 
 def _select_models(config, labels):
@@ -26,12 +26,27 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     experiments = commands.add_parser("experiments").add_subparsers(dest="action", required=True)
     experiments.add_parser("list")
+    status = experiments.add_parser("status")
+    status.add_argument("--output", required=True)
+    recovery = commands.add_parser("recovery").add_subparsers(dest="action", required=True)
+    for name in ("inspect", "plan", "resume"):
+        child = recovery.add_parser(name)
+        child.add_argument("--output", required=True)
+        if name == "resume":
+            for flag in ("execute", "allow-live"):
+                child.add_argument("--" + flag, action="store_true")
+            child.add_argument("--old-root")
+            child.add_argument("--config")
+    setup = commands.add_parser("setup").add_subparsers(dest="action", required=True)
+    for action in ("initialize", "configure-models", "show-models", "menu"):
+        setup.add_parser(action)
     batch = experiments.add_parser("batch-plan")
     batch.add_argument("--manifest", required=True)
     batch.add_argument("--package", action="append", choices=PACKAGES)
     for action in ("plan", "run"):
         child = experiments.add_parser(action)
         child.add_argument("--config", required=True)
+        child.add_argument("--models-file")
         child.add_argument("--model", action="append")
         child.add_argument("--scenario", action="append")
         child.add_argument("--condition", action="append")
@@ -48,6 +63,7 @@ def main(argv=None):
     estimate.add_argument("--config", required=True)
     estimate.add_argument("--capture", action="store_true")
     estimate.add_argument("--model", action="append")
+    estimate.add_argument("--models-file")
     usage = commands.add_parser("usage").add_subparsers(dest="action", required=True).add_parser("summarize")
     usage.add_argument("--output", required=True)
     for flag in ("destination", "model", "experiment", "start", "end"):
@@ -62,6 +78,7 @@ def main(argv=None):
         child = signals.add_parser(action)
         child.add_argument("--config", required=True)
         child.add_argument("--model", action="append")
+        child.add_argument("--models-file")
         if action == "capture":
             for flag in ("execute", "allow-live", "resume"):
                 child.add_argument("--" + flag, action="store_true")
@@ -76,20 +93,38 @@ def main(argv=None):
     config_parser = commands.add_parser("config").add_subparsers(dest="action", required=True)
     validate = config_parser.add_parser("validate")
     validate.add_argument("--config", required=True)
+    validate.add_argument("--models-file")
     for action in ("analyze", "plot"):
         child = commands.add_parser(action)
         child.add_argument("--output", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "experiments" and args.action == "list":
+        def configured(path):
+            return load_config(path, models_file=getattr(args, "models_file", None), local_models=True)
+        if args.command == "setup":
+            from .deployment import initialize, configure_models, show_models, menu
+            result = {"initialize": initialize, "configure-models": configure_models,
+                      "show-models": show_models, "menu": menu}[args.action]()
+        elif args.command == "recovery" or (args.command == "experiments" and args.action == "status"):
+            from .recovery import recover_status
+            output = project_path(args.output)
+            if args.action == "resume":
+                from .experiment_runner import run_experiment
+                from .deployment import resume_configuration, load_local_environment
+                config = resume_configuration(output, args.old_root, configured(args.config) if args.config else None)
+                load_local_environment()
+                result = run_experiment(config, execute=args.execute, allow_live=args.allow_live, resume=True)
+            else:
+                result = recover_status(output)
+        elif args.command == "experiments" and args.action == "list":
             result = PACKAGES
         elif args.command == "experiments" and args.action == "batch-plan":
-            path = Path(args.manifest)
+            path = project_path(args.manifest)
             entries = json.loads(path.read_text(encoding="utf-8"))
             result = {name: make_plan(item) for name, location in entries.items()
-                      if (item := load_config(path.parent / location))["experiment"]["id"] in (args.package or PACKAGES)}
+                      if (item := configured(path.parent / location))["experiment"]["id"] in (args.package or PACKAGES)}
         elif args.command == "budget":
-            config = _select_models(load_config(args.config), args.model)
+            config = _select_models(configured(args.config), args.model)
             if args.capture:
                 from .signal_bank import signal_plan
                 plan = signal_plan(config)
@@ -98,29 +133,31 @@ def main(argv=None):
                 result = make_plan(config)["token_budget"]
         elif args.command == "usage":
             from .usage_reports import summarize_usage
-            result = summarize_usage(args.output, args.destination or Path(args.output) / "usage_summary",
+            result = summarize_usage(project_path(args.output), project_path(args.destination or Path(args.output) / "usage_summary"),
                                      model=args.model, experiment=args.experiment, start=args.start, end=args.end)
         elif args.command == "archive":
             from .runtime_archive import inspect_archive
-            result = inspect_archive(args.output, request_id=args.request_id, model=args.model,
+            result = inspect_archive(project_path(args.output), request_id=args.request_id, model=args.model,
                                      subject=args.subject, round_t=args.round)
         elif args.command == "signals":
             from .signal_bank import capture, export_bank, inspect_bank, signal_plan
             if args.action == "export":
-                result = export_bank(args.output, args.destination, source_condition=args.condition)
+                result = export_bank(project_path(args.output), project_path(args.destination), source_condition=args.condition)
             elif args.action in {"validate", "inspect"}:
-                result = inspect_bank(args.bank)
+                result = inspect_bank(project_path(args.bank))
                 gaps = any(row["missing_rounds"] or (args.rounds and row["last_round"] < args.rounds)
                            for row in result["coverage"])
                 if args.action == "validate" and gaps:
                     raise ValueError("Signal Bank has missing rounds or is shorter than the requested horizon")
             elif args.action == "plan":
-                result = signal_plan(_select_models(load_config(args.config), args.model))
+                result = signal_plan(_select_models(configured(args.config), args.model))
             else:
-                result = capture(_select_models(load_config(args.config), args.model), execute=args.execute,
+                from .deployment import load_local_environment
+                load_local_environment()
+                result = capture(_select_models(configured(args.config), args.model), execute=args.execute,
                                  allow_live=args.allow_live, resume=args.resume)
         elif args.command == "config":
-            config = load_config(args.config)
+            config = configured(args.config)
             if config["provider"]["provider_type"] == "multi" and not any(
                 model.get("enabled", True) for model in config["provider"]["models"].values()
             ):
@@ -129,11 +166,11 @@ def main(argv=None):
             else:
                 result = {"valid": True, "resolved_configuration": config, "plan": make_plan(config)}
         elif args.command == "experiments":
-            config = _select_models(load_config(args.config), args.model)
+            config = _select_models(configured(args.config), args.model)
             if getattr(args, "archive", None):
                 config["archiving"] = args.archive
             if getattr(args, "output", None):
-                config["output"] = args.output
+                config["output"] = str(project_path(args.output))
             if getattr(args, "scenario", None):
                 scenarios = config.get("scenarios", ["wellbeing_default"])
                 selected = [item for item in scenarios if (item if isinstance(item, str) else item["id"]) in args.scenario]
@@ -152,6 +189,8 @@ def main(argv=None):
                 result = make_plan(config)
             else:
                 from .experiment_runner import run_experiment
+                from .deployment import load_local_environment
+                load_local_environment()
                 if args.execute:
                     plan = make_plan(config)
                     print(json.dumps(plan, ensure_ascii=False), file=sys.stderr)
@@ -164,17 +203,20 @@ def main(argv=None):
                 result = run_experiment(config, execute=args.execute, allow_live=args.allow_live, resume=args.resume)
         elif args.command == "analyze":
             from .experiment_analysis import analyze
-            result = analyze(args.output)
+            result = analyze(project_path(args.output))
         else:
             from .research_plots import plot_experiment
-            result = plot_experiment(args.output)
+            result = plot_experiment(project_path(args.output))
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        if isinstance(result, dict) and (result.get("failed", 0) or result.get("stop_reason") in {"budget_exhausted", "provider_failure"}):
+        if isinstance(result, dict) and (result.get("failed", 0) or result.get("stop_reason")):
             return 1
         return 0
     except (ValueError, KeyError, OSError, PermissionError) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("Interrupted. Use recovery plan to inspect an existing run.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

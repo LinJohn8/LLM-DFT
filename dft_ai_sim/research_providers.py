@@ -11,7 +11,7 @@ import numpy as np
 
 from .research_data import digest
 from .rate_limit import wait_for_rate_limit
-from .token_budget import BudgetExhausted, RequestLedger, normalize_usage
+from .token_budget import BudgetExhausted, RequestLedger, UnknownRequest, normalize_usage
 from .runtime_archive import redact
 from .structured_signals import SignalOutputError, check_signal, decode_signal, output_parameters
 
@@ -22,6 +22,9 @@ SIGNAL_KEYS = ("A_t_ai", "M_t_ai", "Q_t_ai")
 def check_context(spec, state_source):
     mode = spec.get("context_mode", "task_only")
     endpoint = urlsplit(spec["base_url"])
+    port = endpoint.port
+    if port == 0:
+        raise ValueError("Invalid provider endpoint port")
     if endpoint.username or endpoint.password or endpoint.query or endpoint.fragment or not endpoint.hostname:
         raise ValueError("Invalid provider endpoint")
     local = spec.get("deployment_mode") == "local" or mode == "local_closed_loop"
@@ -36,6 +39,29 @@ def check_context(spec, state_source):
     if mode in {"synthetic_state", "synthetic_closed_loop"} and state_source != "synthetic":
         raise ValueError("External state feedback requires synthetic data")
     return mode
+
+
+def provider_credentials(spec, state_source):
+    for name in ("model_id", "base_url"):
+        if not isinstance(spec.get(name), str) or not spec[name].strip():
+            raise ValueError(f"Missing provider field: {name}")
+    mode = check_context(spec, state_source)
+    if spec["model_id"].startswith("configure-model") or urlsplit(spec["base_url"]).hostname == "api.example.invalid":
+        raise ValueError("Replace placeholder model IDs and endpoints before execution")
+    local = spec.get("deployment_mode") == "local" or mode == "local_closed_loop"
+    variable = spec.get("api_key_env")
+    key = "local-inference" if local and not variable else os.environ.get(variable or "", "")
+    if not key.strip():
+        raise ValueError(f"Missing provider environment variable: {variable}")
+    return mode, local, key
+
+
+def preflight_models(config):
+    specs = config["provider"].get("models", {"single": config["provider"]})
+    source = "synthetic" if config["data"].get("synthetic") else "questionnaire"
+    for spec in specs.values():
+        if spec.get("enabled", True) and spec["provider_type"] in LIVE_TYPES:
+            provider_credentials(spec, source)
 
 
 @dataclass(frozen=True)
@@ -101,7 +127,7 @@ class CheckedProvider:
             audit.setdefault("validated_signal", clean)
             validated["_audit"] = audit
             return validated
-        except BudgetExhausted:
+        except (BudgetExhausted, UnknownRequest, OSError):
             raise
         except Exception as exc:
             code = getattr(exc, "code", None)
@@ -246,18 +272,9 @@ class OpenAICompatibleProvider:
         if not allow_live:
             raise PermissionError("Live provider requires explicit --allow-live authorization")
         from openai import OpenAI
-        for field_name in ("model_id", "base_url"):
-            if not isinstance(spec.get(field_name), str) or not spec[field_name].strip():
-                raise ValueError(f"Missing provider field: {field_name}")
-        local = spec.get("deployment_mode") == "local" or spec.get("context_mode") == "local_closed_loop"
-        key = os.environ.get(spec.get("api_key_env") or "")
-        if local and not spec.get("api_key_env"):
-            key = "local-inference"
-        if not key:
-            raise ValueError(f"Missing provider environment variable: {spec.get('api_key_env')}")
+        self.context_mode, local, key = provider_credentials(spec, state_source)
         self.spec, self.scenario = dict(spec), scenario
         self.kind = spec.get("provider_type", "openai_compatible")
-        self.context_mode = check_context(spec, state_source)
         self.state_source = state_source
         self.ledger = ledger or RequestLedger()
         self.request_context = {}
@@ -351,10 +368,11 @@ class OpenAICompatibleProvider:
                 strict = self.ledger.settings.get("strict") or self.spec.get("token_budget", {}).get("strict")
                 input_floor = len(prompt.encode("utf-8")) + len(json.dumps(structure).encode("utf-8")) + 64 if strict else 0
                 ticket = self.ledger.reserve({**identity, "cache_key": cache_key}, budget_spec,
-                                             signal_type, attempt, input_floor=input_floor)
+                                             signal_type, attempt, input_floor=input_floor, prepare=True)
                 usage = normalize_usage(None, anthropic=self.anthropic)
                 raw, parsed, finish = None, None, None
                 details = {"actual_prompt": prompt}
+                ticket = self.ledger.dispatch(ticket)
                 try:
                     if self.anthropic:
                         response = self.client.messages.create(**request_options)
@@ -396,8 +414,11 @@ class OpenAICompatibleProvider:
                         details["response_metadata"] = {"request_id": getattr(exc, "request_id", None)}
                     if parsed is not None and code != "nonfinite_value":
                         details["parsed_json"] = parsed
+                    uncertain = type(exc).__name__ in {"APITimeoutError", "APIConnectionError"} and not usage["usage_available"]
                     requests.append(self.ledger.complete(ticket, redact(usage, self.secret), error=exc,
-                                                         details=redact(details, self.secret)))
+                                                         details=redact(details, self.secret), unknown=uncertain))
+                    if uncertain and self.ledger.unknown_policy != "retry_with_unknown_usage_record":
+                        raise UnknownRequest(ticket[0]["request_id"], self.ledger.unknown_policy) from exc
                     status = getattr(exc, "status_code", None)
                     if isinstance(exc, SignalOutputError) and code != "model_refusal" and format_left:
                         format_left -= 1

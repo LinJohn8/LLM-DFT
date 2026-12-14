@@ -1,5 +1,46 @@
 # LLM_DFT: 人-AI 协同决策仿真项目
 
+## 新电脑安装与启动
+
+安装 Git 和 Python 3.11 至 3.13。Windows 可双击 setup.bat，也可在 PowerShell 执行：
+
+    git clone https://github.com/LinJohn8/LLM-DFT.git
+    cd LLM-DFT
+    ./setup.bat
+    ./configure_models.bat
+    ./start_research.bat
+
+Linux 和 macOS 依次运行 sh setup.sh、sh start_research.sh setup configure-models、
+sh start_research.sh。脚本创建独立的 .venv 并检查依赖，保留已有本地配置。
+Linux 若提示缺少 ensurepip，请安装发行版提供的 Python venv 包。
+
+### 计划、预算与恢复
+
+    ./start_research.bat config validate --config configs/experiments/pilot/e6.json
+    ./start_research.bat budget estimate --config configs/experiments/pilot/e6.json --model model_01
+    ./start_research.bat experiments run --config configs/experiments/examples/mock_capture.json --output outputs/mock-demo --execute --non-interactive
+    ./start_research.bat recovery plan --output outputs/mock-demo
+    ./start_research.bat recovery resume --output outputs/mock-demo --execute
+    ./start_research.bat usage summarize --output outputs/mock-demo
+
+启动器展示请求、Token、磁盘空间估算及 Checkpoint 间隔。真实 Pilot 和 E6 还需
+--allow-live。更换模型、任务或数学配置时，请使用新目录。预算耗尽后可更新预算配置，
+再用原目录和 --resume 继续。分析和制图可用启动菜单，或执行 analyze --output RUN、
+plot --output RUN。
+
+### 留档、跨电脑迁移与排错
+
+所有归档模式默认逐轮保存到 round_checkpoints/<job_id>/。个体结果位于 trajectories/，
+完整归档还会保存每轮数值及状态，并在 artifacts/llm_requests/ 保存原始回复。
+request_usage.jsonl 保存请求状态、已接受信号和 Token 账单。Ctrl+C 或运行目录内的
+.stop_run 可请求停止，续跑前移除停止文件。
+
+迁移时先停止原电脑运行，复制整个运行目录和外部 Signal Bank、输入 CSV、归一化文件及
+历史参考，保证字节与路径映射一致。新电脑单独配置凭据，先用 recovery inspect --output RUN
+检查，再用 recovery resume --output RUN --old-root 原项目绝对路径 --execute 续跑。项目目录
+以外的路径可用 --config 提供兼容配置。只在一台电脑继续写入该运行。
+常见故障见[恢复说明](docs/research_extensions.md#checkpoints-and-portability)。
+
 ## 研究实验
 
 研究 CLI 复用原始 DFT。注意权重和方案评价决定即时效价，反馈矩阵把偏好带入下一轮。历史四组实验仍可使用原入口。E0—E6 的条件、五模型配置、信号复用、预算和分析见[研究协议](docs/research_extensions.md#experiment-protocols)。
@@ -19,9 +60,9 @@
 ### 五模型运行与本地归档
 
 model_01 至 model_05 依次对应 Claude、GPT、DeepSeek、Grok 和 Qwen。
-将研究模板复制到 Git 忽略的 configs/models.local.json，让实验的
-provider.models_file 指向该文件。填入模型 ID、版本、端点和已确认的能力，
-通过环境变量注入密钥。本地 Qwen 可参考 configs/models.qwen-local.example.json。
+向导将模型 ID、端点和 JSON 输出能力写入 configs/models.local.json，密钥保存于 .env。
+使用研究模板的实验会自动读取本地配置，显式 --models-file 优先。模型能力需另行 Pilot。
+本地 Qwen 可参考 configs/models.qwen-local.example.json，并预先启动兼容的回环服务。
 
     python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/stages/batch-plan.json
     python -m dft_ai_sim.cli experiments plan --config configs/experiments/pilot/e6.json --model model_01

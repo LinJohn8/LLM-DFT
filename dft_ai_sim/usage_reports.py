@@ -60,6 +60,7 @@ def totals(rows, reuse=()):
     return {**{key: fields[key] if key in seen else None for key in FIELDS},
         "request_count": len(rows), "successful_requests": status["success"],
         "failed_request_count": status["failed"], "pending_requests": status["pending"],
+        "request_outcome_unknown": status["request_outcome_unknown"],
         "retry_count": status["retries"], "unknown_usage_requests": status["unknown"],
         "new_cloud_api_tokens": fields["cloud"], "new_local_inference_tokens": fields["local"],
         "estimated_tokens": fields["estimated"], "historical_replayed_tokens": sum(historical.values()),
@@ -144,14 +145,7 @@ def write_usage_reports(output, rows, reuse=()):
     return total
 
 
-def summarize_usage(root, destination, *, model=None, experiment=None, start=None, end=None):
-    root = Path(root)
-    if not root.is_dir():
-        raise FileNotFoundError(root)
-    start = date.fromisoformat(start).isoformat() if start else None
-    end = date.fromisoformat(end).isoformat() if end else None
-    if start and end and end < start:
-        raise ValueError("Usage end date precedes start date")
+def read_request_events(root):
     rows, reuse = {}, {}
     for path in root.rglob("*.jsonl"):
         if path.name != "request_usage.jsonl" and not path.name.endswith(".usage.jsonl"):
@@ -174,8 +168,21 @@ def summarize_usage(root, destination, *, model=None, experiment=None, start=Non
                     request = "legacy-" + digest(identity)
                     event["request_id"] = request
                 previous = rows.get(request)
-                if previous is None or previous["status"] == "pending":
+                priority = {"reserved": 0, "pending": 1, "request_outcome_unknown": 2, "success": 3, "failed": 3}
+                if previous is None or priority.get(event["status"], 3) > priority.get(previous["status"], 3):
                     rows[request] = event
+    return {key: row for key, row in rows.items() if row["status"] != "reserved"}, reuse
+
+
+def summarize_usage(root, destination, *, model=None, experiment=None, start=None, end=None):
+    root = Path(root)
+    if not root.is_dir():
+        raise FileNotFoundError(root)
+    start = date.fromisoformat(start).isoformat() if start else None
+    end = date.fromisoformat(end).isoformat() if end else None
+    if start and end and end < start:
+        raise ValueError("Usage end date precedes start date")
+    rows, reuse = read_request_events(root)
     def include(row):
         timestamp = row.get("request_timestamp", "")[:10]
         return (model is None or model in {row.get("model_label"), row.get("model_family"), row.get("model_id")}) and (
