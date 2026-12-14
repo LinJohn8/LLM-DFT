@@ -12,6 +12,8 @@ import numpy as np
 from .research_data import digest
 from .rate_limit import wait_for_rate_limit
 from .token_budget import BudgetExhausted, RequestLedger, normalize_usage
+from .runtime_archive import redact
+from .structured_signals import SignalOutputError, check_signal, decode_signal, output_parameters
 
 LIVE_TYPES = {"openai_compatible", "deepseek", "minimax_openai", "minimax_anthropic", "anthropic_compatible"}
 SIGNAL_KEYS = ("A_t_ai", "M_t_ai", "Q_t_ai")
@@ -22,10 +24,14 @@ def check_context(spec, state_source):
     endpoint = urlsplit(spec["base_url"])
     if endpoint.username or endpoint.password or endpoint.query or endpoint.fragment or not endpoint.hostname:
         raise ValueError("Invalid provider endpoint")
+    local = spec.get("deployment_mode") == "local" or mode == "local_closed_loop"
+    if local:
+        if endpoint.scheme not in {"http", "https"} or endpoint.hostname not in {"127.0.0.1", "::1"}:
+            raise ValueError("Local inference requires a literal loopback endpoint")
     if mode == "local_closed_loop":
         if endpoint.scheme not in {"http", "https"} or endpoint.hostname not in {"127.0.0.1", "::1"} or not spec.get("allow_local_state"):
             raise ValueError("Local state requires explicit permission and a literal loopback endpoint")
-    elif endpoint.scheme != "https":
+    elif not local and endpoint.scheme != "https":
         raise ValueError("External research endpoints require HTTPS")
     if mode in {"synthetic_state", "synthetic_closed_loop"} and state_source != "synthetic":
         raise ValueError("External state feedback requires synthetic data")
@@ -98,16 +104,19 @@ class CheckedProvider:
         except BudgetExhausted:
             raise
         except Exception as exc:
-            raise SignalProviderError(type(exc).__name__, getattr(exc, "status_code", None)) from exc
+            code = getattr(exc, "code", None)
+            error_type = type(exc.__cause__).__name__ if code == "invalid_json" else type(exc).__name__
+            raise SignalProviderError(error_type, getattr(exc, "status_code", None), code=code) from exc
 
 
 class SignalProviderError(RuntimeError):
     """A provider request or its signal validation failed."""
 
-    def __init__(self, error_type, status_code=None):
+    def __init__(self, error_type, status_code=None, *, code=None):
         super().__init__(error_type)
         self.provider_error_type = error_type
         self.status_code = status_code
+        self.code = code
 
 
 class SignalNoiseProvider:
@@ -225,7 +234,9 @@ class ReplayProvider:
                 "model": record.get("model_id", record.get("model", "unknown")),
                 "mode": "replay", "signal_source_id": self.source_id, "signal_trace_id": self.trace_id,
                 "_audit": {"replay_metadata": {key: record.get(key) for key in
-                           ("capture_protocol", "source_condition", "context_mode", "prompt_version", "original_decision_round")},
+                           ("capture_protocol", "source_condition", "context_mode", "prompt_version", "original_decision_round")} | {
+                               "source_usage": [{"request_id": item.get("request_id"), "total_tokens": item.get("total_tokens")}
+                                                for item in record.get("request_usage", [])]},
                            "signal_hash": digest({k: record[k] for k in ("A_t_ai", "M_t_ai", "Q_t_ai")})}}
 
 
@@ -235,22 +246,26 @@ class OpenAICompatibleProvider:
         if not allow_live:
             raise PermissionError("Live provider requires explicit --allow-live authorization")
         from openai import OpenAI
-        for field_name in ("model_id", "base_url", "api_key_env"):
+        for field_name in ("model_id", "base_url"):
             if not isinstance(spec.get(field_name), str) or not spec[field_name].strip():
                 raise ValueError(f"Missing provider field: {field_name}")
-        key = os.environ.get(spec["api_key_env"])
+        local = spec.get("deployment_mode") == "local" or spec.get("context_mode") == "local_closed_loop"
+        key = os.environ.get(spec.get("api_key_env") or "")
+        if local and not spec.get("api_key_env"):
+            key = "local-inference"
         if not key:
-            raise ValueError(f"Missing provider environment variable: {spec['api_key_env']}")
+            raise ValueError(f"Missing provider environment variable: {spec.get('api_key_env')}")
         self.spec, self.scenario = dict(spec), scenario
         self.kind = spec.get("provider_type", "openai_compatible")
         self.context_mode = check_context(spec, state_source)
         self.state_source = state_source
         self.ledger = ledger or RequestLedger()
         self.request_context = {}
+        self.secret = key
         self.anthropic = self.kind in {"minimax_anthropic", "anthropic_compatible"}
         kwargs = {"api_key": key, "base_url": spec["base_url"],
                   "timeout": float(spec.get("timeout", 60)), "max_retries": 0}
-        if self.context_mode == "local_closed_loop":
+        if local:
             import httpx
             kwargs["http_client"] = httpx.Client(trust_env=False, follow_redirects=False)
         if self.anthropic:
@@ -267,78 +282,141 @@ class OpenAICompatibleProvider:
         context = json.dumps({"options": self.scenario["options"], "attributes": attributes, "state": state},
                              ensure_ascii=False)
         requests = []
+        originals = {}
 
         def request(instruction, signal_type):
             prompt = instruction + " Use the option and attribute order given. Data: " + context
             capability = self.spec.get("capabilities", {})
+            structured_mode, structure = output_parameters(self.spec, len(options), len(attributes), signal_type)
             request_options = {"model": self.spec["model_id"],
-                               "messages": [{"role": "user", "content": prompt}]}
-            omitted = []
-            if capability.get("response_format", not self.anthropic) and not self.anthropic:
-                request_options["response_format"] = {"type": "json_object"}
-            else:
-                omitted.append("response_format")
+                               "messages": [{"role": "user", "content": prompt}], **structure}
+            omitted = ["response_format"] if structured_mode == "prompt_json" else []
+            configured = {**self.spec.get("reasoning_settings", {}), **self.spec}
             for name in ("temperature", "top_p", "max_tokens", "seed", "reasoning_effort"):
-                if name in self.spec and capability.get(name, not self.anthropic or name not in {"seed", "reasoning_effort"}):
-                    request_options[name] = self.spec[name]
-                elif name in self.spec:
+                if configured.get(name) is None:
+                    continue
+                native = not self.anthropic or name != "seed"
+                if self.anthropic and name == "reasoning_effort":
+                    if capability.get("supports_reasoning_effort", capability.get("reasoning_effort", False)):
+                        request_options.setdefault("extra_body", {}).setdefault("output_config", {})["effort"] = configured[name]
+                        continue
+                    native = False
+                if native and capability.get("supports_" + name, capability.get(name, True)):
+                    request_options[name] = configured[name]
+                elif self.spec.get("unsupported_parameter_policy", "omit") == "reject":
+                    raise ValueError(f"Unsupported request parameter: {name}")
+                else:
                     omitted.append(name)
             if self.anthropic:
                 request_options.setdefault("max_tokens", 200)
-                if "thinking" in self.spec:
-                    request_options["thinking"] = self.spec["thinking"]
+            elif "max_tokens" in request_options and self.spec.get("output_limit_field") == "max_completion_tokens":
+                request_options["max_completion_tokens"] = request_options.pop("max_tokens")
+            if configured.get("thinking") is not None:
+                if self.anthropic and capability.get("supports_thinking", True):
+                    request_options["thinking"] = configured["thinking"]
+                elif self.kind == "deepseek" and capability.get("supports_thinking", False):
+                    request_options.setdefault("extra_body", {})["thinking"] = configured["thinking"]
+                elif self.spec.get("unsupported_parameter_policy", "omit") == "reject":
+                    raise ValueError("Unsupported request parameter: thinking")
+                else:
+                    omitted.append("thinking")
             audit = {"prompt_hash": digest(prompt), "request_settings": {k: v for k, v in request_options.items()
-                     if k != "messages"}, "omitted_options": omitted}
-            identity = {**self.request_context, **audit, "round_t": round_t}
-            cache_key = digest([self.kind, self.spec["base_url"], signal_type, identity]) if self.ledger.path else None
+                     if k != "messages"}, "omitted_options": omitted, "prompt_version": "research_v2",
+                     "structured_output_mode": structured_mode, "state_hash": digest(state)}
+            identity = {"model_label": self.spec.get("model_label") or self.spec["model_id"],
+                        "model_family": self.spec.get("model_family"), "model_id": self.spec["model_id"],
+                        "deployment_mode": "local" if self.context_mode == "local_closed_loop" else self.spec.get("deployment_mode", "cloud"),
+                        "generation_mode": self.spec.get("generation_mode", "unified_call"), "signal_type": signal_type,
+                        **{key: value for key, value in self.request_context.items() if value is not None},
+                        **audit, "round_t": round_t}
+            cache_key = digest([self.kind, self.spec["base_url"], self.spec.get("model_version"), signal_type, identity]) if self.ledger.path else None
             if cache_key in self.ledger.cache:
                 event = self.ledger.cache[cache_key]
+                originals.update(event.get("original_signal", event["accepted_signal"]))
+                self.ledger.note_reuse(identity, event, "cached_response_reuse")
                 requests.append({**audit, "signal_type": signal_type, "reused_attempt": event["attempt"],
+                                 "request_id": event.get("request_id"),
                                  "request_count": 0, "request_latency": 0.0})
                 return event["accepted_signal"]
-            for attempt in range(self.spec.get("max_retries", 2) + 1):
+            network_left = self.spec.get("max_retries", 2)
+            format_left = self.spec.get("format_retries", 0)
+            for attempt in range(network_left + format_left + 1):
                 wait_for_rate_limit(self.spec["base_url"] + "/" + self.spec["model_id"], self.spec.get("requests_per_minute"))
                 budget_spec = {k: v for k, v in self.spec.items() if k != "max_tokens"}
-                if "max_tokens" in request_options:
-                    budget_spec["max_tokens"] = request_options["max_tokens"]
-                input_floor = len(prompt.encode("utf-8")) + 64 if self.ledger.settings.get("strict") else 0
+                cap = request_options.get("max_tokens", request_options.get("max_completion_tokens"))
+                if cap is not None:
+                    budget_spec["max_tokens"] = cap
+                if self.context_mode == "local_closed_loop":
+                    budget_spec["deployment_mode"] = "local"
+                strict = self.ledger.settings.get("strict") or self.spec.get("token_budget", {}).get("strict")
+                input_floor = len(prompt.encode("utf-8")) + len(json.dumps(structure).encode("utf-8")) + 64 if strict else 0
                 ticket = self.ledger.reserve({**identity, "cache_key": cache_key}, budget_spec,
                                              signal_type, attempt, input_floor=input_floor)
                 usage = normalize_usage(None, anthropic=self.anthropic)
+                raw, parsed, finish = None, None, None
+                details = {"actual_prompt": prompt}
                 try:
                     if self.anthropic:
                         response = self.client.messages.create(**request_options)
-                        raw = "".join(block.text for block in response.content if block.type == "text")
                     else:
                         response = self.client.chat.completions.create(**request_options)
-                        raw = response.choices[0].message.content
-                    usage = normalize_usage(response.usage.model_dump() if response.usage is not None else None,
-                                            anthropic=self.anthropic)
-                    parsed = json.loads(raw or "")
-                    keys = {"attention": {"A_t_ai"}, "evaluation": {"M_t_ai"}, "confidence": {"Q_t_ai"},
-                            "unified": set(SIGNAL_KEYS)}[signal_type]
-                    if not isinstance(parsed, dict) or set(parsed) != keys:
-                        raise ValueError("Provider returned unexpected JSON fields")
-                    if signal_type == "unified":
-                        validate_payload(parsed, len(options), len(attributes))
-                    elif signal_type == "attention":
-                        validate_payload({**parsed, "M_t_ai": np.full((len(options), len(attributes)), .5),
-                                          "Q_t_ai": .5}, len(options), len(attributes))
-                    elif signal_type == "evaluation":
-                        validate_payload({**parsed, "A_t_ai": np.full(len(attributes), 1 / len(attributes)),
-                                          "Q_t_ai": .5}, len(options), len(attributes))
-                    elif type(parsed["Q_t_ai"]) not in (int, float) or not 0 <= parsed["Q_t_ai"] <= 1:
-                        raise ValueError("Invalid confidence signal")
+                    report = getattr(response, "usage", None)
+                    usage = normalize_usage(report.model_dump() if report is not None else None, anthropic=self.anthropic,
+                        source="local_server" if budget_spec.get("deployment_mode") == "local" else "provider")
+                    details["response_metadata"] = {name: getattr(response, name, None) for name in
+                                                    ("id", "model", "created", "system_fingerprint", "_request_id")}
+                    timings = getattr(response, "timings", None)
+                    if isinstance(timings, dict):
+                        details["response_metadata"]["timings"] = timings
+                    if self.anthropic:
+                        raw = "".join(block.text for block in response.content if block.type == "text")
+                        finish = getattr(response, "stop_reason", None)
+                        refusal = finish == "refusal"
+                    else:
+                        choice = response.choices[0]
+                        raw = choice.message.content
+                        finish = getattr(choice, "finish_reason", None)
+                        refusal = getattr(choice.message, "refusal", None) or finish == "content_filter"
+                    if refusal:
+                        raise SignalOutputError("model_refusal")
+                    if finish in {"length", "max_tokens"}:
+                        raise SignalOutputError("truncated_output")
+                    parsed = decode_signal(raw)
+                    accepted, repair = check_signal(parsed, len(options), len(attributes), signal_type,
+                                                   repair=self.spec.get("numeric_policy") == "clip_normalize")
                 except Exception as exc:
-                    requests.append(self.ledger.complete(ticket, usage, error=exc))
+                    code = getattr(exc, "code", None) or ("timeout" if "timeout" in type(exc).__name__.lower() else "provider_error")
+                    details.update(raw_response_text=raw, finish_reason=finish,
+                                   validation_status="failed", validation_errors=[code], error_class=type(exc).__name__)
+                    if code in {"timeout", "provider_error"}:
+                        details["error_message"] = str(exc)
+                        body = getattr(exc, "body", None)
+                        if isinstance(body, dict) and isinstance(body.get("usage"), dict):
+                            usage = normalize_usage(body["usage"], anthropic=self.anthropic, source="provider_error_body")
+                        details["response_metadata"] = {"request_id": getattr(exc, "request_id", None)}
+                    if parsed is not None and code != "nonfinite_value":
+                        details["parsed_json"] = parsed
+                    requests.append(self.ledger.complete(ticket, redact(usage, self.secret), error=exc,
+                                                         details=redact(details, self.secret)))
                     status = getattr(exc, "status_code", None)
-                    if attempt == self.spec.get("max_retries", 2) or not (status in {408, 409, 429} or
-                            isinstance(status, int) and status >= 500 or type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}):
-                        raise
+                    if isinstance(exc, SignalOutputError) and code != "model_refusal" and format_left:
+                        format_left -= 1
+                        continue
+                    if network_left and (status in {408, 409, 429} or isinstance(status, int) and status >= 500
+                                         or type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}):
+                        network_left -= 1
+                        continue
+                    raise
                 else:
-                    event = self.ledger.complete(ticket, usage, accepted_signal=parsed)
-                    requests.append({key: value for key, value in event.items() if key != "accepted_signal"})
-                    return parsed
+                    originals.update(parsed)
+                    details.update(raw_response_text=raw, parsed_json=parsed, validated_signal=accepted, finish_reason=finish,
+                                   validation_status="repaired" if repair["repair_reason"] else "accepted", **repair)
+                    event = self.ledger.complete(ticket, redact(usage, self.secret), accepted_signal=accepted,
+                                                 details=redact(details, self.secret))
+                    requests.append({key: event[key] for key in ("signal_type", "prompt_hash", "state_hash",
+                        "request_id", "request_count", "request_latency", "structured_output_mode", "total_tokens",
+                        "request_settings", "validation_status", "repair_reason", "repair_magnitude")})
+                    return accepted
 
         mode = self.spec.get("generation_mode", "unified_call")
         if mode == "unified_call":
@@ -354,6 +432,8 @@ class OpenAICompatibleProvider:
         return AISignal(signal.attention, signal.evaluation, signal.confidence,
                         {"provider": self.kind, "model": self.spec["model_id"], "mode": "live",
                          "_audit": {"prompt_version": "research_v2", "generation_mode": mode,
+                                    "model_version": self.spec.get("model_version"),
+                                    "original_signal": originals, "validated_signal": payload,
                                     "context_mode": self.context_mode, "state_source": self.state_source,
                                     "dynamic_feedback": self.context_mode != "task_only",
                                     "request_count": sum(event["request_count"] for event in requests),

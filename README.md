@@ -83,7 +83,26 @@ Run the offline synthetic regression tests from the project root:
 python -m unittest discover -s tests -v
 ```
 
-See [the model notes](docs/research_extensions.md) for formulas and limitations.
+### Five-model runtime
+
+The research template assigns model_01 through model_05 to Claude, GPT,
+DeepSeek, Grok and Qwen. Copy configs/models.research.example.json to the
+ignored configs/models.local.json and point your experiment's provider.models_file
+at it. Enter the model ID, version, endpoint and capabilities for each selected
+slot. Use environment variables for credentials. The local Qwen alternative
+is in configs/models.qwen-local.example.json.
+
+    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/stages/batch-plan.json
+    python -m dft_ai_sim.cli experiments plan --config configs/experiments/pilot/e6.json --model model_01
+    python -m dft_ai_sim.cli usage summarize --output outputs --model model_01
+    python -m dft_ai_sim.cli archive inspect --output outputs/pilot/e6 --model model_01 --round 1
+
+Full archiving is the default. Use --archive signals_only to retain numeric
+signals and metadata, or --archive minimal for the budget journal and recovery
+records. Minimal runs cannot export a complete Replay bank.
+
+See [the model notes](docs/research_extensions.md) for formulas, structured
+output configuration, Live authorization, archive paths and recovery.
 
 This project provides a complete runnable workflow for:
 - Reading and preprocessing wellbeing CSV data

@@ -16,7 +16,8 @@
   },
   "data": {
     "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
-    "mode": "corrected"
+    "mode": "corrected",
+    "duplicate_row_ids": "source_order"
   },
   "sampling": {
     "mode": "fixed",

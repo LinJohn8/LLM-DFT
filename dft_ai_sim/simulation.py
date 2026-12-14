@@ -184,6 +184,7 @@ def run_single_subject_simulation(
     M_t_h = M0_h.copy()
     P_t_h = build_initial_preference(attribute_profile, scenario_config)
     U_t_h = build_initial_uncertainty(attribute_profile, scenario_config)
+    initial_preference, initial_uncertainty = P_t_h.copy(), U_t_h.copy()
     locked_prior_score, locked_prior_group = _try_get_locked_prior_from_row(row)
     if locked_prior_score is not None and locked_prior_group is not None:
         prior_certainty_score, prior_group = locked_prior_score, locked_prior_group
@@ -290,8 +291,8 @@ def run_single_subject_simulation(
             "C": C.copy(),
             "W0_h": W0_h.copy(),
             "M0_h": M0_h.copy(),
-            "P0_h": build_initial_preference(attribute_profile, scenario_config),
-            "U0_h": build_initial_uncertainty(attribute_profile, scenario_config),
+            "P0_h": initial_preference.copy(),
+            "U0_h": initial_uncertainty.copy(),
             "W_t_h": W_t1_h.copy(),
             "M_t_h": M_t1_h.copy(),
             "P_t_h": P_t1_h.copy(),
@@ -309,8 +310,13 @@ def run_single_subject_simulation(
             "ai_dominance_strength": ai_strength,
         }
         if round_observer is not None:
+            ordered = np.sort(P_t1_h)
             step_state.update(
                 W_previous=W_t_h.copy(), M_previous=M_t_h.copy(),
+                P_previous=P_t_h.copy(), U_previous=U_t_h.copy(), delta_M=M_t1_h - M_t_h,
+                deterministic_valence=V_t_h - epsilon_t,
+                preference_margin=float(ordered[-1] - ordered[-2]) if len(ordered) > 1 else float(ordered[-1]),
+                threshold_reached=bool(decision_flag and reason == "threshold_reached"),
                 W_for_evaluation=w_for_evaluation.copy(), base_noise=base_noise, noise_scale=sigma,
                 counterfactual_extension=final_preference is not None,
                 stop_reason=reason if final_preference is None else None,

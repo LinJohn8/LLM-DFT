@@ -16,6 +16,22 @@
 
 使用 `--resume` 续跑同一配置，允许更新预算。`budget_exhausted` 表示预算停止，`provider_failure` 表示请求或信号校验失败，`max_rounds_reached` 表示达到观测上限而右删失。历史 E0 仍需原始配置、任务、随机种子、信号和参考结果。厂商兼容性需真实 Pilot 验证。
 
+### 五模型运行与本地归档
+
+model_01 至 model_05 依次对应 Claude、GPT、DeepSeek、Grok 和 Qwen。
+将研究模板复制到 Git 忽略的 configs/models.local.json，让实验的
+provider.models_file 指向该文件。填入模型 ID、版本、端点和已确认的能力，
+通过环境变量注入密钥。本地 Qwen 可参考 configs/models.qwen-local.example.json。
+
+    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/stages/batch-plan.json
+    python -m dft_ai_sim.cli experiments plan --config configs/experiments/pilot/e6.json --model model_01
+    python -m dft_ai_sim.cli usage summarize --output outputs --model model_01
+    python -m dft_ai_sim.cli archive inspect --output outputs/pilot/e6 --model model_01 --round 1
+
+默认完整归档。--archive signals_only 保留数值信号，--archive minimal 保留预算和恢复记录，
+但无法导出完整回放库。已知 Token、未知用量、历史 Replay 和缓存复用分别统计。
+真实厂商兼容性等待小规模 Pilot。归档和验收报告保存在本地忽略目录。
+
 [English README](README.md)
 
 本项目实现完整可运行流程：

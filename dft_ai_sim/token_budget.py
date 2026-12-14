@@ -8,19 +8,26 @@ import os
 from pathlib import Path
 import time
 from contextlib import contextmanager
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from uuid import uuid4
 
 from .rate_limit import wait_for_rate_limit
 
-FIELDS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens", "total_tokens")
+FIELDS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens", "total_tokens",
+          "cache_creation_tokens")
 LIMITS = {"max_requests_per_model", "max_input_tokens_per_model", "max_output_tokens_per_model",
           "max_total_tokens_per_model", "max_global_requests", "max_global_tokens", "max_concurrency"}
 COUNTS = {"expected_rounds", "estimated_input_tokens_per_round", "estimated_output_tokens_per_round", "retry_allowance"}
-RATES = {"requests_per_minute", "input_price_per_million", "output_price_per_million"}
+RATES = {"requests_per_minute", "input_price_per_million", "output_price_per_million",
+         "cached_input_price_per_million", "reasoning_price_per_million", "cache_creation_price_per_million"}
 
 
 def validate_budget(settings):
-    if not isinstance(settings, dict) or set(settings) - LIMITS - COUNTS - RATES - {"strict"}:
+    if not isinstance(settings, dict) or set(settings) - LIMITS - COUNTS - RATES - {"strict", "currency"}:
         raise ValueError("Invalid budget settings")
+    if "currency" in settings and (not isinstance(settings["currency"], str) or not settings["currency"].strip()):
+        raise ValueError("budget.currency must be a nonempty string")
     for key in (LIMITS | COUNTS) & settings.keys():
         if type(settings[key]) is not int or settings[key] < (0 if key == "retry_allowance" else 1):
             raise ValueError(f"Invalid budget {key}")
@@ -37,7 +44,7 @@ def estimate_budget(plan, spec, settings, protocol=None):
     calls = 3 if split else 1
     inputs = settings.get("estimated_input_tokens_per_round", 2200 if split else 800)
     outputs = settings.get("estimated_output_tokens_per_round", 300 if split else 200)
-    retries = spec.get("max_retries", 2)
+    retries = spec.get("max_retries", 2) + spec.get("format_retries", 0)
     allowance = min(retries, settings.get("retry_allowance", 0))
     count = plan["estimated_trajectories"]
     rounds = plan["max_rounds_per_trajectory"]
@@ -56,34 +63,48 @@ def estimate_budget(plan, spec, settings, protocol=None):
             "maximum_planned_token_estimate": bound * (inputs + outputs),
             "upper_estimate_basis": "Configured assumptions; actual usage may differ",
             "estimated_cost": billable * (inputs * settings["input_price_per_million"] +
-                outputs * settings["output_price_per_million"]) / 1_000_000 if RATES - {"requests_per_minute"} <= settings.keys() else None}
+                outputs * settings["output_price_per_million"]) / 1_000_000
+                if {"input_price_per_million", "output_price_per_million"} <= settings.keys() else None,
+            "currency": settings.get("currency")}
 
 
-def normalize_usage(raw, *, anthropic=False):
+def normalize_usage(raw, *, anthropic=False, source="provider"):
     values = raw or {}
     def count(value):
         return value if type(value) is int and value >= 0 else None
 
+    created = None
     if anthropic:
         base = count(values.get("input_tokens"))
         cached = count(values.get("cache_read_input_tokens"))
         created = count(values.get("cache_creation_input_tokens"))
         inputs = base + (cached or 0) + (created or 0) if base is not None else None
-        output, reasoning, total = count(values.get("output_tokens")), None, None
+        output = count(values.get("output_tokens"))
+        reasoning = count((values.get("output_tokens_details") or {}).get("thinking_tokens"))
+        total = None
         mapping = "anthropic_uncached_plus_cache_writes_and_reads"
     else:
         inputs, output, total = (count(values.get(key)) for key in ("prompt_tokens", "completion_tokens", "total_tokens"))
         cached = count((values.get("prompt_tokens_details") or {}).get("cached_tokens"))
+        if cached is None:
+            cached = count(values.get("prompt_cache_hit_tokens"))
         reasoning = count((values.get("completion_tokens_details") or {}).get("reasoning_tokens"))
         mapping = "openai_cached_and_reasoning_are_subsets"
     if total is None and inputs is not None and output is not None:
         total = inputs + output
-    return dict(zip(FIELDS, (inputs, output, reasoning, cached, total)), raw_usage=raw,
-                usage_mapping=mapping, usage_available=total is not None)
+    return dict(zip(FIELDS, (inputs, output, reasoning, cached, total, created)), raw_usage=raw,
+                usage_mapping=mapping, usage_available=total is not None, usage_is_estimated=False,
+                usage_source=source if raw else "unavailable")
 
 
 class BudgetExhausted(RuntimeError):
-    pass
+    def __init__(self, reason, scope="global"):
+        super().__init__(reason)
+        self.scope = scope
+
+
+def utc_timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
 @contextmanager
@@ -109,17 +130,94 @@ def request_lock(path):
 
 
 class RequestLedger:
-    def __init__(self, path=None, settings=None):
+    def __init__(self, path=None, settings=None, *, run_id=None, archive=None, sync=True):
         self.path = Path(path) if path else None
         self.settings = settings or {}
+        self.run_id = run_id or uuid4().hex
+        self.archive = archive
+        self.sync = sync
         self.attempts = {}
         self.cache = {}
+        self.reuse = {}
+        self.totals = Counter()
+        self.by_model = defaultdict(Counter)
+        self.by_experiment = defaultdict(Counter)
+        self._next_attempt = 1
+        self._handle = None
         if self.path and self.path.exists():
-            with self.path.open(encoding="utf-8") as handle:
-                for line in handle:
+            self._restore()
+
+    def __enter__(self):
+        if self.path:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._handle = self.path.open("a", encoding="utf-8", newline="\n")
+        return self
+
+    def recover_archived_requests(self):
+        if self.archive is None:
+            return
+        for event in list(self.attempts.values()):
+            if event["status"] == "pending" and (completed := self.archive.recover(event)) is not None:
+                self.record(completed)
+
+    def __exit__(self, *_):
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+    def _restore(self):
+        with self.path.open("r+b") as handle:
+            while line := handle.readline():
+                try:
                     event = json.loads(line)
-                    self.attempts[event["attempt"]] = event
-                    self._index_signal(event)
+                except (ValueError, UnicodeError):
+                    if line.endswith(b"\n") or handle.read(1):
+                        raise ValueError("Invalid request journal event") from None
+                    handle.truncate(handle.tell() - len(line))
+                    break
+                if not line.endswith(b"\n"):
+                    handle.write(b"\n")
+                if event.get("run_id"):
+                    self.run_id = event["run_id"]
+                self._remember(event)
+
+    def _update(self, event, sign):
+        for totals in (self.totals, self.by_model[event["model_label"]],
+                       self.by_experiment[event.get("experiment_id", event.get("experiment"))]):
+            totals["requests"] += sign
+            totals[event["status"]] += sign
+            totals["unknown_usage"] += sign * (not event.get("usage_available", False))
+            for field in FIELDS:
+                value = event.get(field)
+                if value is None:
+                    totals["unknown_" + field] += sign
+                else:
+                    totals[field] += sign * value
+            if event["status"] == "pending":
+                for field, value in event.get("reservation", {}).items():
+                    totals["reserved_" + field] += sign * value
+
+    def _remember(self, event):
+        if "reuse_id" in event:
+            self.reuse[event["reuse_id"]] = event
+            return
+        attempt = event["attempt"]
+        previous = self.attempts.get(attempt)
+        if previous is not None:
+            self._update(previous, -1)
+        self.attempts[attempt] = event
+        self._update(event, 1)
+        self._next_attempt = max(self._next_attempt, attempt + 1)
+        self._index_signal(event)
+
+    def note_reuse(self, context, source, kind):
+        from .research_data import digest
+        identity = {**context, "run_id": self.run_id, "source_request_id": source.get("request_id"),
+                    "reuse_kind": kind}
+        reuse_id = digest(identity)
+        if reuse_id not in self.reuse:
+            self.record({**identity, "reuse_id": reuse_id, "request_count": 0,
+                         "historical_tokens": source.get("total_tokens"), "request_timestamp": utc_timestamp()})
 
     def _index_signal(self, event):
         if event.get("cache_key") and "accepted_signal" in event:
@@ -127,91 +225,98 @@ class RequestLedger:
 
     def record(self, event):
         if self.path:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as handle:
+            if self._handle is None:
+                with self:
+                    self.record(event)
+                return
+            else:
+                handle = self._handle
                 print(json.dumps(event, allow_nan=False), file=handle)
                 handle.flush()
-                os.fsync(handle.fileno())
-        self.attempts[event["attempt"]] = event
-        self._index_signal(event)
+                if self.sync:
+                    os.fsync(handle.fileno())
+        self._remember(event)
 
     def reserve(self, context, spec, signal_type, retry, *, input_floor=0):
         limits = self.settings
-        rows = list(self.attempts.values())
-        if limits.get("strict") and ("max_tokens" not in spec or any(not r["usage_available"] for r in rows)):
-            raise BudgetExhausted("Strict budget requires a configured output cap and known usage for prior requests")
+        model = context.get("model_label") or spec.get("model_label") or spec["model_id"]
+        model_totals = self.by_model[model]
+        model_limits = spec.get("token_budget", {})
+        strict = limits.get("strict") or model_limits.get("strict")
+        if strict and "max_tokens" not in spec:
+            raise BudgetExhausted("Strict budget requires an output cap", "model")
+        if strict and model_totals["unknown_usage"]:
+            raise BudgetExhausted("Strict budget requires known usage for prior model requests", "model")
         split = spec.get("generation_mode") == "split_calls"
         divisor = 3 if split else 1
-        inputs = max(input_floor, math.ceil(limits.get("estimated_input_tokens_per_round", 2200 if split else 800) / divisor))
-        outputs = spec.get("max_tokens", math.ceil(limits.get("estimated_output_tokens_per_round", 300 if split else 200) / divisor))
-        model = context.get("model_label") or spec["model_id"]
-        model_rows = [row for row in rows if row["model_label"] == model]
+        estimates = {**limits, **model_limits}
+        inputs = max(input_floor, math.ceil(estimates.get("estimated_input_tokens_per_round", 2200 if split else 800) / divisor))
+        outputs = spec.get("max_tokens", math.ceil(estimates.get("estimated_output_tokens_per_round", 300 if split else 200) / divisor))
         reserved = {"input_tokens": inputs, "output_tokens": outputs, "total_tokens": inputs + outputs}
-        for limit, used in (("max_global_requests", len(rows)), ("max_requests_per_model", len(model_rows))):
+        for limit, used in (("max_global_requests", self.totals["requests"]), ("max_requests_per_model", model_totals["requests"])):
             if limit in limits and used >= limits[limit]:
-                raise BudgetExhausted(limit)
-        for limit, field, group in (("max_global_tokens", "total_tokens", rows),
-                ("max_input_tokens_per_model", "input_tokens", model_rows),
-                ("max_output_tokens_per_model", "output_tokens", model_rows),
-                ("max_total_tokens_per_model", "total_tokens", model_rows)):
-            if limit in limits and (any(row[field] is None for row in group) or
-                    reserved[field] + sum(row[field] for row in group) > limits[limit]):
-                raise BudgetExhausted(limit)
+                raise BudgetExhausted(limit, "global" if limit.startswith("max_global") else "model")
+        if "max_requests_per_model" in model_limits and model_totals["requests"] >= model_limits["max_requests_per_model"]:
+            raise BudgetExhausted("max_requests_per_model", "model")
+        for limit, field, totals, scope in (("max_global_tokens", "total_tokens", self.totals, "global"),
+                ("max_input_tokens_per_model", "input_tokens", model_totals, "model"),
+                ("max_output_tokens_per_model", "output_tokens", model_totals, "model"),
+                ("max_total_tokens_per_model", "total_tokens", model_totals, "model")):
+            caps = [settings[limit] for settings in (limits, model_limits) if limit in settings]
+            if caps and (totals["unknown_" + field] or reserved[field] + totals[field] > min(caps)):
+                raise BudgetExhausted(limit, scope)
         wait_for_rate_limit("research_global_budget", limits.get("requests_per_minute"))
-        event = {**context, "attempt": len(rows) + 1, "model_label": model, "model_id": spec["model_id"],
+        attempt = self._next_attempt
+        event = {**context, "schema_version": 2, "run_id": self.run_id, "request_id": f"{self.run_id}-{attempt}",
+                 "attempt": attempt, "attempt_id": retry + 1, "request_timestamp": utc_timestamp(),
+                 "experiment_id": context.get("experiment_id", context.get("experiment")),
+                 "model_label": model, "model_id": spec["model_id"], "model_family": spec.get("model_family"),
+                 "model_version": spec.get("model_version"), "provider_type": spec.get("provider_type"),
+                 "deployment_mode": spec.get("deployment_mode", "cloud"),
+                 "pricing": {key: estimates[key] for key in RATES | {"currency"}
+                             if key != "requests_per_minute" and key in estimates},
+                 "generation_mode": spec.get("generation_mode", "unified_call"), "request_status": "pending",
                  "signal_type": signal_type, "retry_count": int(retry > 0), "request_count": 1,
                  "status": "pending", "reservation": reserved, **normalize_usage(None)}
         self.record(event)
         return event, time.monotonic()
 
-    def complete(self, reservation, usage, error=None, accepted_signal=None):
+    def complete(self, reservation, usage, error=None, accepted_signal=None, details=None):
         event, started = reservation
-        result = {**event, **usage, "status": "failed" if error else "success",
-                  "error_type": type(error).__name__ if error else None,
+        status = "failed" if error else "success"
+        latency = time.monotonic() - started
+        codes = (details or {}).get("validation_errors") or []
+        error_type = (codes[0] if codes else getattr(error, "code", type(error).__name__)) if error else None
+        result = {**event, **usage, "status": status, "request_status": status, "response_timestamp": utc_timestamp(),
+                  "request_latency_ms": latency * 1000,
+                  "error_type": error_type,
                   "http_status": getattr(error, "status_code", None),
-                  "request_latency": time.monotonic() - started, "failed_request_count": int(error is not None)}
+                  "request_latency": latency, "failed_request_count": int(error is not None)}
         if accepted_signal is not None:
             result["accepted_signal"] = accepted_signal
+        if details:
+            result.update({key: details[key] for key in ("validation_status", "validation_errors", "repair_reason",
+                           "repair_magnitude") if key in details})
+            if details.get("repair_reason"):
+                result["original_signal"] = details["parsed_json"]
+        if self.archive and details:
+            relative = self.archive.write_request(result, details)
+            if relative:
+                result["archive_path"] = relative
         self.record(result)
         return result
 
     def write_reports(self, output, plan, **checkpoint):
         from .experiment_runner import atomic_json
-        from .research_data import digest
+        from .usage_reports import write_usage_reports
         output = Path(output)
-        rows = list(self.attempts.values())
-        def aggregate(events):
-            groups = {}
-            rounds = {}
-            for row in events:
-                if row["total_tokens"] is not None:
-                    trajectory = digest({key: row.get(key) for key in ("model_label", "subject_id", "scenario_id",
-                        "sampling_batch", "replicate_id", "random_seed", "condition", "parameters")})
-                    groups[trajectory] = groups.get(trajectory, 0) + row["total_tokens"]
-                    round_key = (trajectory, row.get("round_t"))
-                    rounds[round_key] = rounds.get(round_key, 0) + row["total_tokens"]
-            sums = {field: [row[field] for row in events if row[field] is not None] for field in FIELDS}
-            ordered = sorted(rounds.values())
-            return {**{field: sum(items) if items else None for field, items in sums.items()},
-                    "request_count": len(events), "retry_count": sum(row["retry_count"] for row in events),
-                    "failed_request_count": sum(row["status"] == "failed" for row in events),
-                    "unknown_usage_requests": sum(not row["usage_available"] for row in events),
-                    "mean_known_tokens_per_trajectory": sum(groups.values()) / len(groups) if groups else None,
-                    "mean_known_tokens_per_round": sum(ordered) / len(ordered) if ordered else None,
-                    **{f"known_round_tokens_p{p}": ordered[math.ceil(len(ordered) * p / 100) - 1] if ordered else None
-                       for p in (50, 90, 95)}}
+        model = checkpoint.pop("model_label", None)
+        seed = checkpoint.pop("random_seed", None)
+        def keep(row):
+            return (model is None or row.get("model_label") == model) and (seed is None or row.get("random_seed") == seed)
+        rows = [row for row in self.attempts.values() if keep(row)]
+        total = write_usage_reports(output, rows, [row for row in self.reuse.values() if keep(row)])
         atomic_json(output / "budget_plan.json", plan)
-        atomic_json(output / "budget_actual.json", {**aggregate(rows), **checkpoint,
+        atomic_json(output / "budget_actual.json", {**total, **checkpoint,
                     "unknown_usage_affects_remaining_budget": any(not row["usage_available"] for row in rows),
                     "external_requests_attempted": bool(rows), "limits": self.settings})
-        for label, key in (("model", "model_label"), ("experiment", "experiment"), ("condition", "condition"),
-                           ("signal_type", "signal_type"), ("failure", "error_type")):
-            grouped = {}
-            for row in rows:
-                if row.get(key) is not None:
-                    grouped.setdefault(row[key], []).append(row)
-            name = "request_failure_summary.csv" if label == "failure" else f"token_usage_by_{label}.csv"
-            with (output / name).open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.DictWriter(handle, fieldnames=[key, *aggregate([])])
-                writer.writeheader()
-                writer.writerows({key: value, **aggregate(group)} for value, group in grouped.items())

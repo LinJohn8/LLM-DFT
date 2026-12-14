@@ -1,0 +1,9 @@
+{
+  "validation": "validation.json",
+  "core_research": "core.json",
+  "extended_robustness": "../research/e5.json",
+  "feedback_sensitivity": "robustness-feedback.json",
+  "process_noise_sensitivity": "robustness-process-noise.json",
+  "threshold_sensitivity": "robustness-threshold.json",
+  "signal_strength_sensitivity": "robustness-signal-strength.json"
+}

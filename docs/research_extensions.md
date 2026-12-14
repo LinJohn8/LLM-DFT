@@ -117,6 +117,77 @@ supported parameter.
 
 ## Experiment protocols
 
+### Runtime configuration
+
+Point provider.models_file at an ignored local copy of the five-slot template.
+Claude uses the Anthropic Messages adapter. GPT, Grok and cloud Qwen use the
+Chat Completions adapter. DeepSeek uses the same transport with its own options.
+For Qwen via Ollama or llama.cpp, use the local template and select the server's
+model ID and API path at a literal loopback address. Local state feedback also
+requires local_closed_loop and allow_local_state. Local clients disable redirects
+and environment proxy settings.
+
+Auto selects declared strict schema, then JSON Object, then declared non-strict
+schema, then Prompt JSON. Set supports_schema_constraints only when the model
+accepts array and numeric bounds. Claude's native structured format is sent
+through output_config.format. The local_grammar option requires a server that
+accepts a Chat Completions response_format with type json_object and schema.
+Python validates every numeric signal, including the attention sum. The default
+strict numeric policy rejects invalid values. Clip-normalize retains the original
+values and repair magnitude. Format retries are separately configured and billed.
+Unified and split generation are independent protocols. Split confidence receives
+the generated attention and evaluation. Transport status is IMPLEMENTED /
+MOCK_TESTED / LIVE_VALIDATION_PENDING.
+
+The staged plans use 15 subjects and one seed for Validation, and 100 subjects,
+three seeds and one sampling batch for Core Research. Extended Robustness uses
+the existing E5 repeated-sampling grid and separate feedback, process-noise,
+decision-threshold and signal-strength sweeps. The independent E6 Pilot uses a smaller
+budget. The following Live commands require your configured model and endpoint.
+
+    python -m dft_ai_sim.cli config validate --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli budget estimate --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli signals plan --config configs/experiments/pilot/e6.json
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/pilot/e6.json --model model_01 --execute --allow-live
+    python -m dft_ai_sim.cli signals capture --config configs/experiments/pilot/e6.json --model model_01 --execute --allow-live
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/research/e6_replay.json --execute
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/research/e6.json --model model_01 --execute --allow-live --non-interactive
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/research/e6.json --model model_01 --execute --allow-live --resume
+    python -m dft_ai_sim.cli usage summarize --output outputs --experiment e6 --destination local_reports/usage
+    python -m dft_ai_sim.cli archive inspect --output outputs/pilot/e6 --model model_01 --subject SUBJECT_ID --round 1
+
+### Archive and accounting
+
+Each run owns request_usage.jsonl, run_id.json, checkpoint.json and per-seed or
+per-model directories where applicable. Full mode writes per-attempt gzip files
+under artifacts/llm_requests and per-trajectory AI and DFT round states under
+trajectories. Signals-only keeps signal records and extension markers. Minimal
+retains accepted responses in the journal for safe recovery and omits exportable
+trajectory signals. A crash may leave an unresolved pending attempt. Resume
+recovers completed gzip records before dispatching new requests. Required unknown
+usage blocks new requests under a token cap.
+
+The fixed capture plan preprocesses the same input and reports the sampled ID
+union by seed and batch. A shared task matrix needs the same generation seed.
+The supplied questionnaire has duplicate rows and lacks explicit subject IDs.
+Its pilot and research templates use duplicate_row_ids=source_order, appending
+an occurrence number only to colliding generated IDs. Preserve the input CSV
+and its row order across capture and Replay. Supply explicit unique subject IDs
+when row order or source files must change.
+Each live model bank records task and generation identity, original and validated
+values, and request IDs. Replay refuses missing rounds. Use a distinct bank for
+each independent capture.
+
+Project usage deduplicates journal events by request ID. Filters include --model,
+--experiment, --start and --end. CSV, JSON and Markdown report known cloud and
+local Token, estimated and unknown usage, Replay and cache reuse separately.
+Known means and round percentiles include recorded known totals. Local throughput
+uses end-to-end request time. Cached and reasoning counts are subsets unless the
+transport reports disjoint buckets. Optional per-million input, output, cache
+read, cache creation and reasoning prices produce estimates by currency. Budget
+plans use configured assumptions. Intermediate outputs, test reports and local
+model artifacts belong under ignored directories.
+
 Root experiment JSON files are development examples. `pilot/` plans two
 subjects and three rounds. `research/` plans 100 subjects, 200 rounds,
 three seeds, two sample batches and two replicates. Task matrix seeds

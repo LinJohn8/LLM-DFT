@@ -1,0 +1,56 @@
+{
+  "experiment": {
+    "id": "e5",
+    "conditions": [
+      "human_only",
+      "attention_only",
+      "evaluation_only",
+      "strict_dual_path"
+    ]
+  },
+  "data": {
+    "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
+    "mode": "corrected",
+    "duplicate_row_ids": "source_order"
+  },
+  "sampling": {
+    "mode": "random",
+    "size": 100,
+    "batches": 2
+  },
+  "scenarios": [
+    {
+      "id": "low_tradeoff",
+      "attribute_tradeoff": "low",
+      "utility_closeness": "low",
+      "generation_seed": 420
+    },
+    {
+      "id": "high_tradeoff",
+      "attribute_tradeoff": "high",
+      "utility_closeness": "high",
+      "generation_seed": 420
+    }
+  ],
+  "random_seeds": [
+    42,
+    73,
+    109
+  ],
+  "replicates": 2,
+  "simulation": {
+    "max_rounds": 200
+  },
+  "provider": {
+    "provider_type": "rule"
+  },
+  "stage": "research",
+  "output": "outputs/research/robustness/threshold",
+  "parameters": {
+    "decision_threshold": [
+      0.75,
+      0.85,
+      0.95
+    ]
+  }
+}

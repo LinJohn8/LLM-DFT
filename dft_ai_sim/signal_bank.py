@@ -5,9 +5,7 @@ import json
 import os
 from pathlib import Path
 
-import pandas as pd
-
-from .research_data import canonical, digest, preprocess_for_research
+from .research_data import canonical, digest
 from .research_providers import SIGNAL_KEYS, validate_payload
 
 PROTOCOLS = {"constant_reference", "fixed_temporal_sequence", "recorded_live_trace"}
@@ -44,6 +42,8 @@ def read_bank(path):
                     raise ValueError(f"Incomplete signal bank record on line {line_number}")
                 if digest(record["validated_signal"]) != record["signal_hash"]:
                     raise ValueError(f"Validated signal differs on line {line_number}")
+                if "original_signal_hash" in record and digest(record["original_signal"]) != record["original_signal_hash"]:
+                    raise ValueError(f"Original signal hash mismatch on line {line_number}")
             records[key] = record
     return records
 
@@ -89,8 +89,12 @@ def require_coverage(records, spec, subjects, scenario_id, scenario, rounds):
                 validate_payload(row, len(scenario["options"]), len(scenario["attribute_names"]))
                 if row.get("task_hash") and row["task_hash"] != task_hash(scenario):
                     raise ValueError("Replay task matrix differs from the captured task")
-                if spec.get("expected_model_id") and row.get("model_id", row.get("model")) != spec["expected_model_id"]:
-                    raise ValueError("Replay model identity does not match expected_model_id")
+                for field in ("model_id", "model_version", "prompt_version", "generation_mode", "generation_settings_hash"):
+                    expected = spec.get("expected_" + field)
+                    actual = row.get(field, row.get("model") if field == "model_id" else None)
+                    if expected and actual != expected:
+                        label = "model identity" if field == "model_id" else field
+                        raise ValueError(f"Replay {label} does not match expected_{field}")
     if missing:
         raise ValueError(f"Missing {len(missing)} required Replay signals; first missing index: {missing[0]}")
 
@@ -104,12 +108,14 @@ def bank_record(signal, *, subject_id, scenario_id, round_t, source_id, trace_id
     audit = signal.get("llm_audit", signal.get("_audit", {}))
     values = audit.get("validated_signal", {field: signal[field] for field in SIGNAL_KEYS})
     keep = {"signal_type", "prompt_hash", "request_settings", "omitted_options", "reused_attempt",
+            "request_id", "structured_output_mode", "state_hash", "validation_status", "repair_reason", "repair_magnitude",
             "request_count", "retry_count", "failed_request_count", "request_latency", "status",
             "usage_available", "usage_mapping", "raw_usage", "input_tokens", "output_tokens",
             "reasoning_tokens", "cached_input_tokens", "total_tokens"}
     requests = [{key: value for key, value in item.items() if key in keep} for item in audit.get("requests", [])]
     return {**values, "schema_version": 1, "provider_type": signal.get("provider"), "model_id": signal.get("model"),
-            "model_label": model_label or signal.get("model"), "subject_id": str(subject_id),
+            "model_label": model_label or signal.get("model"), "model_version": audit.get("model_version"),
+            "subject_id": str(subject_id),
             "scenario_id": scenario_id, "round_t": round_t, "signal_source_id": source_id,
             "signal_trace_id": trace_id, "capture_protocol": protocol, "source_condition": source_condition,
             "context_mode": audit.get("context_mode", signal.get("mode")), "state_source": audit.get("state_source"),
@@ -117,7 +123,9 @@ def bank_record(signal, *, subject_id, scenario_id, round_t, source_id, trace_id
             "task_hash": captured_task_hash,
             "prompt_version": audit.get("prompt_version"), "generation_mode": audit.get("generation_mode"),
             "generation_settings": [item.get("request_settings") for item in requests],
+            "generation_settings_hash": digest([item.get("request_settings") for item in requests]),
             "original_signal": audit.get("original_signal", values), "validated_signal": values,
+            "original_signal_hash": digest(audit.get("original_signal", values)),
             "artificial_noise": audit.get("signal_noise"), "stored_signal_stage": "before_artificial_interventions",
             "signal_hash": digest(values), "request_usage": requests, "generation_status": "success",
             "original_decision_round": decision_round, "counterfactual_extension": extension,
@@ -130,34 +138,61 @@ def _write_record(handle, row):
     os.fsync(handle.fileno())
 
 
+def _capture_coverage(config, plan):
+    from .experiment_runner import file_hash, prepare_subjects, sample_subjects
+    from .scenarios import resolve_scenario
+    reference = config["data"].get("normalization_path")
+    source_hash = file_hash(plan["input_path"])
+    data, _ = prepare_subjects(config, plan["input_path"], source_hash, reference)
+    batches_by_seed, scenarios = {}, {}
+    for seed in config.get("random_seeds", [plan["random_seed"]]):
+        batches, _ = sample_subjects(config, data, seed)
+        batches_by_seed[str(seed)] = [batch["subject_id"].astype(str).tolist() for batch in batches]
+        for spec in config.get("scenarios", ["wellbeing_default"]):
+            name, scenario = resolve_scenario(spec, seed)
+            if name in scenarios and task_hash(scenarios[name]) != task_hash(scenario):
+                raise ValueError(f"Task {name} changes across seeds. Set generation_seed or capture separate banks")
+            scenarios[name] = scenario
+    subjects = sorted({subject for batches in batches_by_seed.values() for batch in batches for subject in batch})
+    return data, scenarios, {"subject_ids": subjects, "batches_by_seed": batches_by_seed,
+        "task_hashes": {name: task_hash(scenario) for name, scenario in scenarios.items()}, "data_sha256": source_hash,
+        "normalization_sha256": file_hash(reference) if reference else None}
+
+
 def signal_plan(config):
     from .experiment_config import make_plan, merge_budgets
+    from .runtime_archive import archive_plan
     from .token_budget import estimate_budget
     plan = make_plan(config)
     settings = config.get("signals", {})
     protocol = settings.get("protocol", "fixed_temporal_sequence")
     if protocol not in PROTOCOLS:
         raise ValueError("Unknown capture protocol")
-    if "random_seeds" in config:
-        raise ValueError("Specify one simulation seed per distinct Signal Bank")
-    if config.get("sampling", {}).get("mode", "fixed") != "fixed":
-        raise ValueError("Signal capture requires a fixed cohort. Select the full replay pool or explicit subject IDs")
     rounds = plan["max_rounds_per_trajectory"]
     if protocol == "recorded_live_trace":
-        if len(plan["conditions"]) != 1 or len(plan["parameter_combinations"]) != 1 or plan["replicates"] != 1:
-            raise ValueError("Recorded capture requires one source condition, parameter set and replicate")
-        return {**plan, "capture_protocol": protocol, "state_policy": "source_trajectory"}
-    traces = plan["sample_size"] * len(plan["scenarios"])
+        if (len(plan["conditions"]) != 1 or len(plan["parameter_combinations"]) != 1 or plan["replicates"] != 1
+                or len(config.get("random_seeds", [plan["random_seed"]])) != 1 or plan["batches"] != 1):
+            raise ValueError("Recorded capture requires one source condition, parameter set, seed, batch and replicate")
+        if plan["archiving"]["mode"] == "minimal":
+            raise ValueError("Recorded capture requires full or signals_only archiving")
+        _, _, coverage = _capture_coverage(config, plan)
+        return {**plan, "coverage": coverage, "capture_protocol": protocol, "state_policy": "source_trajectory"}
+    _, _, coverage = _capture_coverage(config, plan)
+    traces = len(coverage["subject_ids"]) * len(plan["scenarios"])
     size = {"estimated_trajectories": traces, "max_rounds_per_trajectory": rounds}
     spec = config["provider"]
     models = ({name: item for name, item in spec["models"].items() if item.get("enabled", True)}
               if spec["provider_type"] == "multi" else {"default": spec})
     if any(model.get("context_mode", "task_only") != "task_only" for model in models.values()):
         raise ValueError("Predetermined signals require task-only Live prompts or an offline provider on fixed initial state")
-    budgets = {name: estimate_budget(size, model, {**config.get("budget", {}), "expected_rounds": rounds}, protocol)
+    budgets = {name: estimate_budget(size, model, {**config.get("budget", {}), **model.get("token_budget", {}),
+                                                  "expected_rounds": rounds}, protocol)
                for name, model in models.items()}
-    return {**plan, "capture_protocol": protocol, "state_policy": "fixed_initial_state_or_neutral_task_only",
-            "expected_records": traces * rounds * len(models), "capture_budget": {
+    records = traces * rounds * len(models)
+    capture_archiving = archive_plan(config, records, sum(item["maximum_planned_requests"] for item in budgets.values()))
+    return {**plan, "coverage": coverage, "capture_protocol": protocol, "state_policy": "fixed_initial_state_or_neutral_task_only",
+            "capture_archiving": capture_archiving,
+            "expected_records": records, "capture_budget": {
                 **merge_budgets(list(budgets.values())), "by_model": budgets}}
 
 
@@ -198,78 +233,88 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
         if result.get("failed") or result.get("stop_reason"):
             return result
         return export_bank(plan["output_path"], destination, source_condition=plan["conditions"][0])
-    if config["provider"]["provider_type"] == "multi":
+    from .runtime_archive import RequestArchive
+    journal = destination.with_name(destination.stem + ".usage.jsonl")
+    if journal.exists() and not resume:
+        raise FileExistsError("Signal capture ledger already exists. Use --resume")
+    coverage = _capture_coverage(config, plan)
+    with RequestLedger(journal, config.get("budget"),
+                       archive=RequestArchive(destination.parent, plan["archiving"]["mode"])) as ledger:
+        ledger.recover_archived_requests()
+        from .experiment_runner import atomic_json
+        identity_path = destination.with_suffix(destination.suffix + ".run.json")
+        if not identity_path.exists():
+            atomic_json(identity_path, {"run_id": ledger.run_id})
+        elif not ledger.attempts:
+            ledger.run_id = json.loads(identity_path.read_text(encoding="utf-8"))["run_id"]
+        if config["provider"]["provider_type"] != "multi":
+            return _capture_fixed(config, plan, destination, protocol, config["experiment"].get("model_label"),
+                                  ledger, resume, allow_live, coverage)
         models = {}
-        ledger = RequestLedger(destination.parent / (destination.stem + ".usage.jsonl"), config.get("budget"))
         for name, spec in config["provider"]["models"].items():
             if spec.get("enabled", True):
                 path = destination.with_name(f"{destination.stem}-{digest(name)[:12]}{destination.suffix}")
                 models[name] = _capture_fixed({**config, "provider": {k: v for k, v in spec.items() if k != "enabled"}},
-                    plan, path, protocol, name, ledger, resume, allow_live)
-                if models[name].get("stop_reason"):
+                    plan, path, protocol, name, ledger, resume, allow_live, coverage)
+                if models[name].get("budget_scope") == "global":
                     break
+        ledger.write_reports(destination.with_suffix(destination.suffix + ".budget"), plan["capture_budget"])
         return {"models": models, "stop_reason": next((item["stop_reason"] for item in models.values()
                 if item.get("stop_reason")), None)}
-    ledger = RequestLedger(destination.parent / (destination.stem + ".usage.jsonl"), config.get("budget"))
-    return _capture_fixed(config, plan, destination, protocol, config["experiment"].get("model_label"),
-                          ledger, resume, allow_live)
 
 
-def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, allow_live):
+def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, allow_live, coverage):
     from dataclasses import replace
     from .config import SimulationConfig
-    from .experiment_runner import _provider, atomic_json, file_hash, initial_provider_state
+    from .experiment_runner import _provider, atomic_json, initial_provider_state
     from .research_providers import set_request_context, SignalProviderError
-    from .scenarios import resolve_scenario
     from .token_budget import BudgetExhausted
     if destination.exists() and not resume:
         raise FileExistsError("Signal Bank already exists. Use --resume")
-    mode = config["data"].get("mode", "corrected")
-    raw = pd.read_csv(plan["input_path"], dtype={"subject_id": "string"} if mode == "corrected" else None)
-    source_hash = file_hash(plan["input_path"])
-    reference_path = config["data"].get("normalization_path")
-    reference = json.loads(Path(reference_path).read_text(encoding="utf-8")) if reference_path else None
-    data, _ = preprocess_for_research(raw, mode, source_hash=source_hash,
-                                      reference=reference.get("normalization", reference) if reference else None)
-    from .research_data import sample_batches
-    if config["data"].get("subject_ids"):
-        data = data[data["subject_id"].astype(str).isin(config["data"]["subject_ids"])]
+    data, scenarios, manifest = coverage
+    if manifest != plan["coverage"]:
+        raise ValueError("Signal capture inputs changed after planning")
+    subjects = data[data["subject_id"].astype(str).isin(manifest["subject_ids"])]
     sim = replace(SimulationConfig(), **config.get("simulation", {}))
-    samples, _ = sample_batches(data, mode="fixed", size=plan["sample_size"], seed=sim.random_seed)
     spec = config["provider"]
     if spec["provider_type"] == "replay":
         raise ValueError("Replay already provides reusable signals")
     source = digest({"provider": spec, "label": label, "protocol": protocol})
-    trace = digest({"source": source, "source_hash": source_hash,
-                    "normalization_sha256": file_hash(reference_path) if reference_path else None,
+    trace = digest({"source": source, "coverage": manifest,
                     "config": {key: value for key, value in config.items() if key != "budget"},
                     "prompt_version": "research_v2"})
     cached = read_bank(destination) if destination.exists() else {}
     if any(key[3:] != (source, trace) for key in cached):
         raise ValueError("Cannot resume with different signal capture inputs or generation settings")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    metadata = {"bank": str(destination), "signal_source_id": source, "signal_trace_id": trace,
+    metadata = {"bank": str(destination), "run_id": ledger.run_id, "signal_source_id": source, "signal_trace_id": trace,
+                "coverage_manifest": manifest,
                 "capture_protocol": protocol, "state_policy": plan["state_policy"]}
     atomic_json(destination.with_suffix(destination.suffix + ".meta.json"), metadata)
-    planned_records = plan["sample_size"] * len(plan["scenarios"]) * plan["max_rounds_per_trajectory"]
+    planned_records = len(subjects) * len(scenarios) * plan["max_rounds_per_trajectory"]
     budget_dir = destination.with_suffix(destination.suffix + ".budget")
     try:
         with destination.open("a", encoding="utf-8") as handle:
-            for scenario_spec in config.get("scenarios", ["wellbeing_default"]):
-                scenario_id, scenario = resolve_scenario(scenario_spec, sim.random_seed)
+            for scenario_id, scenario in scenarios.items():
                 provider = _provider(config, scenario_id, scenario, replace(sim, signal_noise_enabled=False,
                                      ai_signal_scale=1.), allow_live, ledger)
-                for _, row in samples[0].iterrows():
+                for _, row in subjects.iterrows():
                     state = initial_provider_state(row, scenario, sim)
                     subject = state["subject_id"]
                     set_request_context(provider, {"subject_id": subject, "scenario_id": scenario_id,
-                        "model_label": label, "experiment": "signal_capture", "condition": protocol})
+                        "model_label": label, "experiment": config["experiment"]["id"], "condition": protocol,
+                        "signal_trace_id": trace, "task_hash": manifest["task_hashes"][scenario_id]})
                     fixed = cached.get((subject, scenario_id, "1", source, trace))
                     for round_t in range(1, plan["max_rounds_per_trajectory"] + 1):
                         if (subject, scenario_id, str(round_t), source, trace) in cached:
                             continue
                         if protocol == "constant_reference" and fixed is not None:
                             entry = {**fixed, "round_t": round_t, "request_usage": [], "reused_from_round": 1}
+                            ledger.note_reuse({"model_label": label or spec.get("model_label") or spec.get("model_id"),
+                                "model_family": spec.get("model_family"), "model_id": spec.get("model_id"),
+                                "experiment_id": config["experiment"]["id"], "scenario_id": scenario_id,
+                                "subject_id": subject, "round_t": round_t, "signal_trace_id": trace,
+                                "condition": protocol}, {}, "constant_reference")
                         else:
                             signal = provider.generate_ai_signals(state, round_t)
                             entry = bank_record(signal, subject_id=subject, scenario_id=scenario_id, round_t=round_t,
@@ -284,14 +329,15 @@ def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, a
         atomic_json(destination.with_suffix(destination.suffix + ".checkpoint.json"),
                     {**metadata, "stop_reason": reason, "reason": str(exc),
                      "completed_records": count, "pending_records": planned_records - count, "attempts": len(ledger.attempts)})
-        ledger.write_reports(budget_dir, plan["capture_budget"], completed_records=count,
+        ledger.write_reports(budget_dir, plan["capture_budget"], completed_records=count, model_label=label,
                              pending_records=planned_records - count, stop_reason=reason)
-        return {**metadata, "stop_reason": reason, "reason": str(exc), "failed": int(reason == "provider_failure")}
+        return {**metadata, "stop_reason": reason, "budget_scope": getattr(exc, "scope", None),
+                "reason": str(exc), "failed": int(reason == "provider_failure")}
     result = {**metadata, **inspect_bank(destination)}
     atomic_json(destination.with_suffix(destination.suffix + ".meta.json"), result)
     atomic_json(destination.with_suffix(destination.suffix + ".checkpoint.json"),
                 {**metadata, "completed_records": result["records"], "pending_records": 0, "stop_reason": None})
-    ledger.write_reports(budget_dir, plan["capture_budget"], completed_records=result["records"], pending_records=0)
+    ledger.write_reports(budget_dir, plan["capture_budget"], model_label=label, completed_records=result["records"], pending_records=0)
     return result
 
 
@@ -311,7 +357,9 @@ def export_bank(output, destination, *, source_condition=None):
         source = digest({"model_label": job.get("model_label"), "provider": artifact.get("configuration_hash")})
         trace = digest({key: job.get(key) for key in ("condition", "sampling_batch", "replicate_id",
                                                      "parameters", "random_seed")})
-        for step, signal in zip(artifact.get("trajectory", []), artifact.get("signals", []), strict=True):
+        signals = artifact.get("signals", artifact.get("signal_records", []))
+        steps = artifact.get("trajectory", signals)
+        for step, signal in zip(steps, signals, strict=True):
             if any(name in signal.get("llm_audit", {}) for name in ("signal_noise", "signal_scale", "confidence_override")) and (
                     "validated_signal" not in signal.get("llm_audit", {})):
                 raise ValueError("Historical trace has artificial interventions without recoverable base signals")

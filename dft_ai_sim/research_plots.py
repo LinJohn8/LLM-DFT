@@ -455,5 +455,57 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
             ax.scatter(np.full(len(group), index), group["difference"],
                        color=COLORS["additional"], alpha=.7)
             for index, (_, group) in enumerate(frame.groupby(["metric", "conflict_level"], sort=True))])
+    usage_path = root / "token_usage_by_request.jsonl"
+    if usage_path.is_file() and usage_path.stat().st_size:
+        request_rows = pd.read_json(usage_path, lines=True)
+        def bars(ax, frame):
+            labels = frame["model_label"].astype(str) + " / " + frame["generation_mode"].astype(str)
+            ax.barh(labels, frame["value"], color=COLORS["attention_only"])
+            ax.set_xlabel(frame["metric"].iloc[0])
+        runtime = []
+        from .usage_reports import totals
+        request_keys = [key for key in ("experiment_id", "scenario_id", "condition", "random_seed",
+                        "sampling_batch", "replicate_id", "parameters", "calibration_target", "model_label",
+                        "model_id", "generation_mode") if key in request_rows]
+        for key in request_keys:
+            if key == "parameters":
+                request_rows[key] = request_rows[key].map(lambda value: json.dumps(value, sort_keys=True))
+        metrics = ("total_tokens", "request_count", "mean_round_trip_ms", "invalid_json_share_of_completed_attempts",
+                   "validation_success_share_of_completed_attempts", "repair_share_of_validated_attempts",
+                   "mean_local_output_tokens_per_wall_second")
+        for group, frame in request_rows.groupby(request_keys, dropna=False):
+            summary = totals(frame.astype(object).where(frame.notna(), None).to_dict("records"))
+            runtime.extend({**dict(zip(request_keys, group)), "metric": metric, "value": summary[metric]}
+                           for metric in metrics if summary[metric] is not None)
+        runtime = pd.DataFrame(runtime)
+        if not runtime.empty:
+            strata = [key for key in request_keys if key not in {"model_id", "model_label", "generation_mode"}] + ["metric"]
+            for group, frame in runtime.groupby(strata, dropna=False):
+                stratum = {key: None if pd.isna(value) else value for key, value in zip(strata, group)}
+                name = f"request_{stratum['metric']}_{digest(stratum)[:12]}"
+                index.append({"plot": name, "stratum": stratum})
+                save(name, frame, bars)
+    signal_rows = []
+    for artifact in artifacts:
+        if artifact["status"] != "success" or not artifact.get("ai_reference_available", True):
+            continue
+        job = artifact["job"]
+        for signal in artifact.get("signals", artifact.get("signal_records", [])):
+            base = signal.get("llm_audit", {}).get("validated_signal", signal)
+            for key in ("A_t_ai", "M_t_ai", "Q_t_ai"):
+                for coordinate, value in np.ndenumerate(np.asarray(base[key])):
+                    signal_rows.append({**dimensions(job), "subject_id": job["subject_id"], "condition": job["condition"],
+                        "signal": key, "coordinate": str(coordinate), "value": value})
+    if signal_rows:
+        signal_frame = pd.DataFrame(signal_rows)
+        units = [column for column in signal_frame.columns if column != "value"]
+        signal_frame = signal_frame.groupby(units, dropna=False, as_index=False)["value"].mean()
+        def signal_distribution(ax, frame):
+            for index_, ((signal, condition), group) in enumerate(frame.groupby(["signal", "condition"])):
+                ax.hist(group["value"], bins=np.linspace(0, 1, 21), histtype="step",
+                        color=list(dict.fromkeys(COLORS.values()))[index_ % 7], label=f"{signal} / {condition}")
+            ax.set_xlabel("Validated signal value (per-subject mean by coordinate)")
+            ax.legend(fontsize=7)
+        stratified_save("validated_signal_distribution", signal_frame, signal_distribution)
     pd.DataFrame(index).to_csv(plot_dir / "strata.csv", index=False)
     return {"generated": generated, "unavailable": sorted(set(unavailable))}

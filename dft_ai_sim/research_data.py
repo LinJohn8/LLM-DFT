@@ -35,7 +35,20 @@ def random_stream(seed, stream, *keys):
     return np.random.default_rng(int(digest([seed, stream, *keys])[:32], 16))
 
 
-def preprocess_for_research(raw, mode, *, source_hash=None, reference=None):
+def research_subject_ids(frame, duplicate_row_ids="reject"):
+    if "subject_id" in frame:
+        return frame["subject_id"].astype("string"), 0
+    columns = sorted(frame.columns)
+    records = frame[columns].astype("string").fillna("").itertuples(index=False, name=None)
+    ids = pd.Series(["row-" + digest([columns, row])[:24] for row in records], index=frame.index, dtype="string")
+    duplicate = ids.duplicated(keep=False)
+    if duplicate_row_ids == "source_order" and duplicate.any():
+        sequence = ids.groupby(ids, sort=False).cumcount().add(1).astype("string")
+        ids.loc[duplicate] = ids.loc[duplicate] + "-" + sequence.loc[duplicate]
+    return ids, int(duplicate.sum())
+
+
+def preprocess_for_research(raw, mode, *, source_hash=None, reference=None, duplicate_row_ids="reject"):
     if mode == 'legacy':
         result = preprocess_data(raw)
         ids = result['subject_id']
@@ -48,11 +61,7 @@ def preprocess_for_research(raw, mode, *, source_hash=None, reference=None):
     result.columns = result.columns.str.strip()
     if result.columns.duplicated().any():
         raise ValueError('Duplicate input columns')
-    if 'subject_id' not in result:
-        columns = sorted(result.columns)
-        records = result[columns].astype('string').fillna('').itertuples(index=False, name=None)
-        result['subject_id'] = ['row-' + digest([columns, row])[:24] for row in records]
-    ids = result['subject_id'].astype('string')
+    ids, duplicate_rows = research_subject_ids(result, duplicate_row_ids)
     if ids.isna().any() or ids.str.strip().eq('').any() or ids.duplicated().any():
         raise ValueError('Nonempty, unique subject IDs are required. Duplicate records require explicit IDs.')
     result['subject_id'] = ids
@@ -85,7 +94,8 @@ def preprocess_for_research(raw, mode, *, source_hash=None, reference=None):
         if col in NEGATIVE_COLUMNS:
             result[col] = 1 - result[col]
     return result, dict(version='corrected_v1', schema=SCHEMA, source_hash=source_hash, normalization=stats,
-                        quality=quality, scope='reference' if reference is not None else 'full_input')
+                        quality=quality, duplicate_row_ids=duplicate_row_ids, duplicate_rows=duplicate_rows,
+                        scope='reference' if reference is not None else 'full_input')
 
 
 def sample_batches(frame, *, mode='fixed', size=None, batches=1, seed=42, strata='prior_group'):

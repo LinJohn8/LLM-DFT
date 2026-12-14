@@ -10,6 +10,8 @@ from decimal import Decimal
 
 from .config import SCENARIO_LIBRARY, SimulationConfig
 from .research_providers import LIVE_TYPES, check_context
+from .runtime_archive import archive_plan
+from .structured_signals import output_mode
 
 
 CONDITIONS = {
@@ -100,7 +102,7 @@ def validate_config(config):
         raise ValueError("Configuration must be a JSON object")
     allowed = {"experiment", "data", "simulation", "sampling", "scenarios", "provider",
                "calibration", "parameters", "logging", "analysis", "output", "replicates",
-               "stage", "random_seeds", "budget", "signals", "signal_request_strategy"}
+               "stage", "random_seeds", "budget", "signals", "signal_request_strategy", "archiving"}
     unknown = set(config) - allowed
     if unknown:
         raise ValueError(f"Unknown top-level fields: {sorted(unknown)}")
@@ -120,6 +122,7 @@ def validate_config(config):
         raise ValueError("random_seeds must contain unique integers")
     from .token_budget import validate_budget
     validate_budget(config.get("budget", {}))
+    archive_plan(config, 0, 0)
     signals = config.get("signals", {})
     if not isinstance(signals, dict) or set(signals) - {"protocol", "destination"}:
         raise ValueError("Invalid signals settings")
@@ -200,15 +203,18 @@ def validate_config(config):
     live_fields = {"provider_type", "model_id", "base_url", "api_key_env", "timeout", "max_retries",
                    "temperature", "generation_mode", "top_p", "max_tokens", "seed", "context_mode",
                    "requests_per_minute", "concurrency", "capabilities", "reasoning_effort", "thinking",
-                   "allow_local_state"}
-    allowed_provider_fields |= live_fields | {"expected_model_id"}
+                   "allow_local_state", "model_label", "model_family", "model_version", "deployment_mode",
+                   "structured_output_mode", "reasoning_settings", "max_concurrency", "token_budget",
+                   "unsupported_parameter_policy", "numeric_policy", "format_retries", "output_limit_field"}
+    replay_identity = {"expected_model_id", "expected_model_version", "expected_prompt_version",
+                       "expected_generation_mode", "expected_generation_settings_hash"}
+    allowed_provider_fields |= live_fields | replay_identity
     if set(provider) - allowed_provider_fields:
         raise ValueError("Unknown provider fields; credentials must be supplied through environment variables")
     per_type = {
         "rule": {"provider_type"},
         "mock": {"provider_type", "attention", "evaluation", "confidence", "confidence_override"},
-        "replay": {"provider_type", "path", "signal_source_id", "signal_trace_id", "confidence_override",
-                   "expected_model_id"},
+        "replay": {"provider_type", "path", "signal_source_id", "signal_trace_id", "confidence_override"} | replay_identity,
         "openai_compatible": {"provider_type", "model_id", "base_url", "api_key_env", "timeout",
                               "max_retries", "temperature", "generation_mode", "top_p", "max_tokens", "seed",
                               "context_mode", "requests_per_minute", "concurrency"},
@@ -239,9 +245,25 @@ def validate_config(config):
         except KeyError as exc:
             raise ValueError(f"Missing mock signal field: {exc}") from exc
     if provider.get("provider_type") in LIVE_TYPES:
-        if not all(isinstance(provider.get(key), str) and provider[key].strip()
-                   for key in ("model_id", "base_url", "api_key_env")):
+        required = {"model_id", "base_url"}
+        if provider.get("deployment_mode") != "local":
+            required.add("api_key_env")
+        if not all(isinstance(provider.get(key), str) and provider[key].strip() for key in required):
             raise ValueError("Live provider requires explicit model_id, base_url and api_key_env")
+        if provider.get("deployment_mode", "cloud") not in {"cloud", "local"}:
+            raise ValueError("Invalid Live deployment_mode")
+        if provider.get("unsupported_parameter_policy", "omit") not in {"omit", "reject"} or provider.get("numeric_policy", "strict") not in {"strict", "clip_normalize"}:
+            raise ValueError("Invalid request parameter or numeric policy")
+        if type(provider.get("format_retries", 0)) is not int or provider.get("format_retries", 0) < 0:
+            raise ValueError("format_retries must be a nonnegative integer")
+        if provider.get("output_limit_field", "max_tokens") not in {"max_tokens", "max_completion_tokens"} or (
+                provider.get("output_limit_field") == "max_completion_tokens" and provider["provider_type"] in {"anthropic_compatible", "minimax_anthropic"}):
+            raise ValueError("Unsupported output_limit_field")
+        if not isinstance(provider.get("reasoning_settings", {}), dict) or set(provider.get("reasoning_settings", {})) - {"reasoning_effort", "thinking"}:
+            raise ValueError("Invalid reasoning_settings")
+        validate_budget(provider.get("token_budget", {}))
+        if set(provider.get("token_budget", {})) & {"max_global_tokens", "max_global_requests"}:
+            raise ValueError("Configure global budgets at the experiment level")
         if provider.get("context_mode", "task_only") not in {
                 "task_only", "synthetic_state", "synthetic_closed_loop", "local_closed_loop"}:
             raise ValueError("Invalid live provider context_mode")
@@ -249,10 +271,14 @@ def validate_config(config):
             raise ValueError("allow_local_state must be boolean")
         capabilities = provider.get("capabilities", {})
         if (not isinstance(capabilities, dict) or set(capabilities) - {
-                "response_format", "temperature", "top_p", "max_tokens", "seed", "reasoning_effort"}
+                "response_format", "temperature", "top_p", "max_tokens", "seed", "reasoning_effort",
+                *{"supports_" + name for name in ("json_object", "json_schema", "strict_schema", "schema_constraints",
+                    "temperature", "top_p", "max_tokens", "seed", "reasoning_effort", "usage_reporting",
+                    "cached_token_reporting", "local_grammar", "thinking")}}
                 or any(type(value) is not bool for value in capabilities.values())):
             raise ValueError("Invalid capabilities")
-        if type(provider.get("concurrency", 1)) is not int or provider.get("concurrency", 1) != 1:
+        output_mode(provider)
+        if any(type(provider.get(key, 1)) is not int or provider.get(key, 1) != 1 for key in ("concurrency", "max_concurrency")):
             raise ValueError("The current experiment runner uses one request at a time")
         rpm = provider.get("requests_per_minute")
         if rpm is not None and (isinstance(rpm, bool) or not isinstance(rpm, (int, float))
@@ -279,10 +305,13 @@ def validate_config(config):
         if "seed" in provider and type(provider["seed"]) is not int:
             raise ValueError("seed must be an integer")
     data = config.get("data", {})
-    if not isinstance(data, dict) or set(data) - {"path", "mode", "normalization_path", "subject_ids", "synthetic"}:
+    if not isinstance(data, dict) or set(data) - {"path", "mode", "normalization_path", "subject_ids", "synthetic", "duplicate_row_ids"}:
         raise ValueError("Invalid data configuration fields")
     if not data.get("path") or data.get("mode", "corrected") not in {"legacy", "corrected"}:
         raise ValueError("data.path and a valid preprocessing mode are required")
+    if data.get("duplicate_row_ids", "reject") not in {"reject", "source_order"} or (
+            "duplicate_row_ids" in data and data.get("mode", "corrected") != "corrected"):
+        raise ValueError("duplicate_row_ids requires corrected preprocessing and reject or source_order")
     if data.get("normalization_path") and data.get("mode", "corrected") != "corrected":
         raise ValueError("Reference normalization requires corrected preprocessing")
     if type(data.get("synthetic", False)) is not bool:
@@ -429,6 +458,7 @@ def make_plan(config):
         for key in ("estimated_trajectories", "max_simulation_rounds", "estimated_request_upper_bound"):
             result[key] = sum(plan[key] for plan in plans)
         result["token_budget"] = merge_budgets([plan["token_budget"] for plan in plans])
+        result["archiving"] = archive_plan(config, result["max_simulation_rounds"], result["estimated_request_upper_bound"])
         if "models" in result:
             result["token_budget"]["by_model"] = {name: merge_budgets([plan["token_budget"]["by_model"][name]
                 for plan in plans]) for name in result["models"]}
@@ -453,6 +483,8 @@ def make_plan(config):
             first[key] = sum(item[key] for item in plans.values())
         first["token_budget"] = merge_budgets([item["token_budget"] for item in plans.values()])
         first["token_budget"]["by_model"] = {name: item["token_budget"] for name, item in plans.items()}
+        first["model_protocols"] = {name: item["model_protocols"] for name, item in plans.items()}
+        first["archiving"] = archive_plan(config, first["max_simulation_rounds"], first["estimated_request_upper_bound"])
         return first
     names = sorted(config.get("parameters", {}))
     combinations = [dict(zip(names, values)) for values in
@@ -472,9 +504,15 @@ def make_plan(config):
         raise ValueError("Input CSV has no columns")
     ids = config["data"].get("subject_ids")
     if ids is not None:
-        if "subject_id" not in columns:
-            raise ValueError("Selecting subject IDs requires an input subject_id column")
-        input_ids = pd.read_csv(data_path, usecols=["subject_id"], dtype="string")["subject_id"]
+        if "subject_id" in columns:
+            input_ids = pd.read_csv(data_path, usecols=["subject_id"], dtype="string")["subject_id"]
+        elif config["data"].get("mode", "corrected") == "corrected":
+            from .research_data import research_subject_ids
+            source = pd.read_csv(data_path)
+            source.columns = source.columns.str.strip()
+            input_ids, _ = research_subject_ids(source, config["data"].get("duplicate_row_ids", "reject"))
+        else:
+            raise ValueError("Selecting legacy subject IDs requires an input subject_id column")
         available = set(input_ids.dropna().astype(str))
         if not set(ids).issubset(available):
             raise ValueError("Selected subject ID not present in input")
@@ -496,14 +534,23 @@ def make_plan(config):
     if config.get("signal_request_strategy") == "required_signals_only":
         token_count = count // len(conditions) * sum(any(condition_settings(name)[:3]) for name in conditions)
     budget = estimate_budget({"estimated_trajectories": token_count, "max_rounds_per_trajectory": rounds},
-                             config["provider"], config.get("budget", {}))
+                             config["provider"], {**config.get("budget", {}), **config["provider"].get("token_budget", {})})
     return {"experiment": config["experiment"]["id"], "conditions": conditions, "parameter_combinations": combinations,
             "stage": config.get("stage", "development"), "protocol": config["experiment"].get("protocol"),
+            "random_seed": config.get("simulation", {}).get("random_seed", 42),
             "subject_count": subjects, "sample_size": size, "batches": batches, "replicates": replicates,
             "scenarios": [item if isinstance(item, str) else item["id"] for item in config.get("scenarios", ["wellbeing_default"])], "estimated_trajectories": count,
             "max_rounds_per_trajectory": rounds, "max_simulation_rounds": total_rounds,
             "estimated_request_upper_bound": budget["maximum_planned_requests"], "token_budget": budget,
             "requires_live": live,
+            "model_protocols": {**{key: config["provider"].get(key) for key in
+                ("model_id", "model_label", "model_family", "provider_type", "token_budget")},
+                "context_mode": config["provider"].get("context_mode", "task_only") if live else config["provider"]["provider_type"],
+                "deployment_mode": config["provider"].get("deployment_mode", "cloud") if live else config["provider"]["provider_type"],
+                "generation_mode": config["provider"].get("generation_mode", "unified_call") if live else None,
+                "structured_output_mode": output_mode(config["provider"]) if live else None},
+            "configured_budget": config.get("budget", {}),
+            "archiving": archive_plan(config, total_rounds, budget["maximum_planned_requests"]),
             "provider": config["provider"]["provider_type"], "input_path": str(data_path),
             "historical_reference_manifest": reference_manifest,
             "historical_reproduction_gaps": (["historical configuration", "historical random seed",
