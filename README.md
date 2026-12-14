@@ -59,7 +59,7 @@ the next round. The original four modes remain available through the historical
 entry points. See [the experiment protocol](docs/research_extensions.md#experiment-protocols)
 for the pilot and research configurations, model settings, signal reuse and budget controls.
 
-    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json
+    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json --example-models
     python -m dft_ai_sim.cli budget estimate --config configs/experiments/pilot/e6.json
     python -m dft_ai_sim.cli signals plan --config configs/experiments/examples/mock_capture.json
     python -m dft_ai_sim.cli signals capture --config configs/experiments/examples/mock_capture.json --execute

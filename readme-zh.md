@@ -46,7 +46,7 @@ request_usage.jsonl 保存请求状态、已接受信号和 Token 账单。Ctrl+
 研究 CLI 复用原始 DFT。注意权重和方案评价决定即时效价，反馈矩阵把偏好带入下一轮。历史四组实验仍可使用原入口。E0—E6 的条件、五模型配置、信号复用、预算和分析见[研究协议](docs/research_extensions.md#experiment-protocols)。
 
     python -m dft_ai_sim.cli experiments list
-    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json
+    python -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json --example-models
     python -m dft_ai_sim.cli config validate --config configs/experiments/pilot/e6.json
     python -m dft_ai_sim.cli budget estimate --config configs/experiments/pilot/e6.json
     python -m dft_ai_sim.cli signals capture --config configs/experiments/examples/mock_capture.json --execute

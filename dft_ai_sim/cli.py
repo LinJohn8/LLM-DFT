@@ -43,6 +43,8 @@ def main(argv=None):
     batch = experiments.add_parser("batch-plan")
     batch.add_argument("--manifest", required=True)
     batch.add_argument("--package", action="append", choices=PACKAGES)
+    batch.add_argument("--example-models", action="store_true",
+                       help="Plan with the manifest configurations' model templates")
     for action in ("plan", "run"):
         child = experiments.add_parser(action)
         child.add_argument("--config", required=True)
@@ -121,8 +123,10 @@ def main(argv=None):
         elif args.command == "experiments" and args.action == "batch-plan":
             path = project_path(args.manifest)
             entries = json.loads(path.read_text(encoding="utf-8"))
-            result = {name: make_plan(item) for name, location in entries.items()
-                      if (item := configured(path.parent / location))["experiment"]["id"] in (args.package or PACKAGES)}
+            from .experiment_config import resolve_paths
+            result = {name: make_plan(resolve_paths(item)) for name, location in entries.items()
+                      if (item := load_config(path.parent / location, local_models=not args.example_models))
+                      ["experiment"]["id"] in (args.package or PACKAGES)}
         elif args.command == "budget":
             config = _select_models(configured(args.config), args.model)
             if args.capture:

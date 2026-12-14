@@ -5,6 +5,7 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -30,5 +31,5 @@ jobs:
             py=.venv/bin/python
           fi
           "$py" -m unittest discover -s tests -v
-          "$py" -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json
+          "$py" -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/research/batch-plan.json --example-models
           "$py" -m dft_ai_sim.cli experiments batch-plan --manifest configs/experiments/stages/batch-plan.json
