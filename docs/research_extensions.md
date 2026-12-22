@@ -132,6 +132,39 @@ supported parameter.
 
 ### Runtime configuration
 
+E6 has two execution modes. In **live** mode, each trajectory fetches its
+current round's AI signal. The Pilot uses task-only input by default.
+For synthetic closed-loop work, set data.synthetic to true and set the
+provider's context_mode to synthetic_closed_loop and state_source to synthetic.
+The request uses dynamic state rounded to three decimal places. The simulation
+continues to use its full-precision state.
+
+**Signal Bank and Replay** uses two commands. Capture stores one sequence per
+model, subject and scenario, shared across conditions and repeated samples.
+Replay uses that sequence to calculate every requested DFT trajectory offline.
+The constant-reference variant stores one AI frame per model, subject and
+scenario and reuses it for every round of the configured horizon. Use the
+temporal variant to retain round-to-round variation.
+
+    python -m dft_ai_sim.cli signals plan --config configs/experiments/research/e6.json
+    python -m dft_ai_sim.cli signals capture --config configs/experiments/research/e6.json --execute --allow-live
+    python -m dft_ai_sim.cli experiments run --config configs/experiments/research/e6_replay.json --models-file outputs/signal_banks/research_e6.jsonl.replay.json --execute --non-interactive
+
+Use --resume with the original capture destination to continue an interrupted
+capture. The capture prints the generated replay models file after every bank
+has complete coverage. Use --capture-protocol constant_reference and a separate
+--destination for a constant-reference capture. The bank hash is checked before
+Replay. Replay output records the execution mode and still includes the full
+DFT state.
+
+The capture configuration allows up to 100 simultaneous requests. Each model's
+max_concurrency sets its worker count and requests_per_minute sets its pacing
+when provided. The ledger batches disk flushes and acknowledges persisted
+requests before transport. Unknown usage remains unknown in reports. During
+isolated recovery its request reservation is retained as an estimated budget
+debit. Consecutive unknown outcomes pause the affected model at
+max_consecutive_unknown_per_model. In-flight requests may still finish.
+
 Point provider.models_file at an ignored local copy of the five-slot template.
 Claude uses the Anthropic Messages adapter. GPT, Grok and cloud Qwen use the
 Chat Completions adapter. DeepSeek uses the same transport with its own options.

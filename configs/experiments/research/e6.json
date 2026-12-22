@@ -1,4 +1,5 @@
 {
+  "execution_mode": "signal_bank_replay",
   "experiment": {
     "id": "e6",
     "conditions": [
@@ -9,7 +10,7 @@
       "strict_dual_path",
       "decoupled_dual_path"
     ],
-    "protocol": "cross_llm_live"
+    "protocol": "cross_llm_shared_signals"
   },
   "data": {
     "path": "data_source/Wellbeing_and_lifestyle_data_Kaggle_sorted.csv",
@@ -49,6 +50,13 @@
   },
   "output": "outputs/research/e6_protocol",
   "stage": "research",
+  "signals": {
+    "protocol": "fixed_temporal_sequence",
+    "destination": "outputs/signal_banks/research_e6.jsonl"
+  },
+  "recovery": {
+    "checkpoint_interval_rounds": 10
+  },
   "random_seeds": [
     42,
     73,
@@ -63,9 +71,9 @@
   "budget": {
     "strict": true,
     "expected_rounds": 50,
-    "max_global_requests": 1000000,
-    "max_requests_per_model": 200000,
-    "max_global_tokens": 1500000000,
-    "max_concurrency": 1
+    "max_global_requests": 3600000,
+    "max_requests_per_model": 720000,
+    "max_global_tokens": 16000000000,
+    "max_concurrency": 100
   }
 }

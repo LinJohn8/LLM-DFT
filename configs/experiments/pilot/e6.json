@@ -1,4 +1,5 @@
 {
+  "execution_mode": "live",
   "experiment": {
     "id": "e6",
     "conditions": [
@@ -36,8 +37,7 @@
     "strict": true,
     "max_global_requests": 150,
     "max_global_tokens": 250000,
-    "max_requests_per_model": 30,
-    "requests_per_minute": 30
+    "max_requests_per_model": 30
   },
   "signals": {
     "protocol": "fixed_temporal_sequence",

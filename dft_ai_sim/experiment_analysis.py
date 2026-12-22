@@ -53,6 +53,7 @@ def load_results(output):
             (signal.get("model") for signal in artifact.get("signals", []) if signal.get("model")), None)
         row["calibration_target"] = row.get("calibration_target", (artifact.get("calibration") or {}).get("target"))
         row["stop_reason"] = artifact.get("stop_reason", artifact["status"])
+        row["execution_mode"] = artifact.get("execution_mode")
         row["confidence_override"] = parameters.get("confidence_override") if isinstance(parameters, dict) else None
         row["parameter_base"] = json.dumps({key: value for key, value in parameters.items()
                                             if key != "confidence_override"}, sort_keys=True)

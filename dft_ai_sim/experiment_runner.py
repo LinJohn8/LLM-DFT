@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import shutil
 import tempfile
+import threading
 
 import numpy as np
 import pandas as pd
@@ -22,7 +23,8 @@ from .mapping import (build_initial_attention, build_initial_evaluation, build_i
 from .mechanical_baseline import evaluation_metrics, fixed_reference_solution, replay_evaluation
 from .research_data import canonical, digest, preprocess_for_research, random_stream, sample_batches
 from .research_providers import SignalProviderError, create_provider, preflight_models, set_request_context, UnusedSignals
-from .token_budget import BudgetExhausted, RequestLedger, UnknownRequest, request_lock
+from .token_budget import BudgetExhausted, ModelPaused, RequestLedger, RunStopped, UnknownRequest, request_lock
+from .research_workers import run_jobs
 from .runtime_archive import RequestArchive, sync_directory
 from .recovery import RoundJournal, check_disk, recovery_settings
 from .output_schema import validate_artifact, validate_manifest
@@ -194,9 +196,13 @@ def sample_subjects(config, data, seed):
 
 
 def scientific_config(config):
+    excluded_provider_fields = {"token_budget", "path", "api_key_env"}
+    if "execution_mode" in config:
+        excluded_provider_fields |= {"max_concurrency", "concurrency", "requests_per_minute"}
+
     def provider(spec):
         return {key: {name: provider(model) for name, model in item.items()} if key == "models" else item
-                for key, item in spec.items() if key not in {"token_budget", "path", "api_key_env"}}
+                for key, item in spec.items() if key not in excluded_provider_fields}
     return {**{key: value for key, value in config.items() if key not in {"budget", "provider", "recovery", "output"}},
             "provider": provider(config["provider"]),
             "simulation": {key: value for key, value in config.get("simulation", {}).items() if key != "stop_signal_file"},
@@ -213,13 +219,23 @@ def recovery_engine_signature():
                    "sources": {path.name: path.read_text(encoding="utf-8") for path in sources}})
 
 
+def _stops_run(reason, scope):
+    return scope == "global" or reason in {"user_cancelled", "interrupted", "request_outcome_unknown"}
+
+
 def run_experiment(config, *, execute=False, allow_live=False, resume=False, _ledger=None):
     plan = make_plan(config)
     if not execute:
         raise PermissionError("Execution requires --execute")
+    if plan["execution_mode"] == "signal_bank_replay" and plan["requires_live"]:
+        raise ValueError("Use signals capture for stage A. Replay execution requires a replay provider.")
+    if config.get("execution_mode") == "signal_bank_replay":
+        specs = config["provider"].get("models", {"single": config["provider"]})
+        if any(spec["provider_type"] != "replay" for spec in specs.values() if spec.get("enabled", True)):
+            raise ValueError("Stage B requires a Signal Bank for every enabled model")
     if plan.get("requires_live") and not allow_live:
         raise PermissionError("Live requests require --allow-live")
-    if plan.get("requires_live") and _ledger is None:
+    if plan.get("requires_live") and _ledger is None and plan["provider"] != "multi":
         preflight_models(config)
     if plan.get("requires_live") and config.get("stage") in {"pilot", "research"}:
         budget = config.get("budget", {})
@@ -239,11 +255,18 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
             if prior and scientific_config(prior["configuration"]) != scientific_config(config):
                 raise ValueError("Cannot resume with changed mathematical or model configuration")
             check_disk(root, 0 if prior else plan["archiving"]["estimated_storage_bytes"] + plan["recovery"]["estimated_storage_bytes"])
-            with RequestLedger(ledger_path, config.get("budget"),
+            recovery = recovery_settings(config)
+            budget = config.get("budget", {})
+            parallel = budget.get("max_concurrency", 1) > 1 or config.get("execution_mode") == "signal_bank_replay" or (
+                "execution_mode" not in config and plan["provider"] == "multi"
+                and int(os.environ.get("LLM_MODEL_PARALLELISM", "1")) > 1)
+            with RequestLedger(ledger_path, budget, parallel=parallel,
+                               isolate_unknown=recovery["unknown_request_policy"] == "skip_affected_trajectory",
+                               unknown_threshold=recovery["max_consecutive_unknown_per_model"],
                                archive=RequestArchive(root, plan["archiving"]["mode"])) as ledger:
                 ledger.recover_archived_requests()
                 ledger.mark_interrupted_requests()
-                ledger.unknown_policy = recovery_settings(config)["unknown_request_policy"]
+                ledger.unknown_policy = recovery["unknown_request_policy"]
                 run_id_path = root / "run_id.json"
                 if resume and run_id_path.exists():
                     ledger.run_id = json.loads(run_id_path.read_text(encoding="utf-8"))["run_id"]
@@ -282,15 +305,24 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
             raise ValueError("Select at least one enabled model for E6")
         if not allow_live and any(spec["provider_type"] in LIVE_TYPES for spec in models.values()):
             raise PermissionError("Live requests require --allow-live")
-        results = {}
-        for name, spec in models.items():
+        def run_model(name, spec):
             model_output = Path(config.get("output", "outputs/research")) / digest(name)[:16]
             model_config = {**config, "provider": spec, "output": str(model_output),
                             "experiment": {**config["experiment"], "model_label": name}}
-            results[name] = run_experiment(model_config, execute=True, allow_live=allow_live,
-                resume=resume and model_output.exists(), _ledger=_ledger)
-            if results[name].get("budget_scope") == "global" or results[name].get("stop_reason") in {"user_cancelled", "interrupted", "request_outcome_unknown"}:
-                break
+            if spec["provider_type"] in LIVE_TYPES:
+                try:
+                    preflight_models(model_config)
+                except ValueError as exc:
+                    return {"failed": 1, "stop_reason": "provider_failure", "reason": str(exc)}
+            return run_experiment(model_config, execute=True, allow_live=allow_live,
+                                  resume=resume and model_output.exists(), _ledger=_ledger)
+
+        results = {}
+        requested_workers = len(models) if _ledger.parallel else 1
+        for (name, _), result in run_jobs(models.items(), lambda item: run_model(*item), requested_workers, _ledger.stop_event):
+            results[name] = result
+            if _stops_run(result.get("stop_reason"), result.get("budget_scope")):
+                _ledger.stop_event.set()
         return _report_children(plan, _ledger, "models", results)
     if plan["provider"] in LIVE_TYPES and not allow_live:
         raise PermissionError("Live requests require --allow-live")
@@ -299,6 +331,9 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
     inputs = {"data": input_hash}
     if plan["provider"] == "replay":
         inputs["replay"] = file_hash(config["provider"]["path"])
+        expected_hash = config["provider"].get("expected_bank_sha256")
+        if "expected_bank_sha256" in config["provider"] and inputs["replay"] != expected_hash:
+            raise ValueError("Signal Bank file hash differs from the captured manifest")
     reference_path = config["data"].get("normalization_path")
     if reference_path:
         inputs["normalization"] = file_hash(reference_path)
@@ -329,7 +364,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
     scenarios = dict(resolve_scenario(spec, seed) for spec in scenario_specs)
     replay_records = None
     if plan["provider"] == "replay":
-        replay_records = read_bank(config["provider"]["path"])
+        replay_records = read_bank(config["provider"]["path"], replay_only=True)
         if config.get("stage") in {"pilot", "research"} or config.get("signal_request_strategy") == "shared_reference":
             subjects = pd.concat(batches)["subject_id"].astype(str).unique()
             for name, scenario in scenarios.items():
@@ -338,6 +373,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
     output.mkdir(parents=True, exist_ok=True)
     if not manifest_path.exists():
         manifest = {"configuration_hash": identity, "configuration": config, "run_id": _ledger.run_id,
+                    "execution_mode": plan["execution_mode"],
                     "inputs": inputs, "plan": plan, "data_audit": data_audit,
                     "historical_reference": historical_reference,
                     "sampling_audit": sampling_audit, "python": platform.python_version(),
@@ -347,7 +383,8 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
     atomic_json(output / "resolved_configuration.json", config)
     atomic_json(output / "data_audit.json", data_audit)
     atomic_json(output / "sampling_audit.json", sampling_audit)
-    completed, failed, skipped, cancelled = 0, 0, 0, 0
+    counts = dict(completed=0, failed=0, skipped=0, cancelled=0)
+    scheduled = set()
     sim_defaults = config.get("simulation", {})
     archive_mode = plan["archiving"]["mode"]
     recovery = recovery_settings(config)
@@ -378,7 +415,6 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                         calibration_config["target"] = parameters["target_strength"]
                     cohort_result = None
                     cohort_error = None
-                    live_provider = None
                     if calibration_config.get("enabled") and calibration_config.get("scope", "per_subject") == "cohort":
                         try:
                             provider = _provider({**config, "provider": provider_spec}, scenario_name, scenario, base,
@@ -390,16 +426,68 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                                              "reason": exc.provider_error_type}
                         except (ValueError, KeyError, OSError) as exc:
                             cohort_error = exc
-                    for _, row in batch.iterrows():
+                    provider_local = threading.local()
+                    provider_kind = provider_spec["provider_type"]
+                    model_label = config["experiment"].get("model_label") or provider_spec.get("model_label") or provider_spec.get("model_id")
+                    workers = _ledger.worker_count(provider_spec, plan["execution_mode"])
+                    def jobs():
+                        for _, row in batch.iterrows():
+                            for condition in plan["conditions"]:
+                                job = {"subject_id": str(row["subject_id"]), "scenario_id": scenario_name,
+                                       "model_label": config["experiment"].get("model_label"),
+                                       "model_id": provider_spec.get("model_id") or provider_spec.get("expected_model_id"),
+                                       "conflict_level": scenario.get("conflict_level", "custom"),
+                                       "task_hash": scenario_hash,
+                                       "prior_group": str(row["prior_group"]),
+                                       "calibration_target": calibration_config.get("target"),
+                                       "sampling_batch": batch_index, "replicate_id": replicate, "condition": condition,
+                                       "parameters": parameters, "signal_trace_id": "pending", "random_seed": seed}
+                                provider_kind = provider_spec["provider_type"]
+                                shared_schedule = provider_kind in {"mock", "replay"}
+                                job["pair_basis"] = (
+                                    "shared_signal_schedule" if shared_schedule
+                                    else "shared_subject_task_randomization"
+                                )
+                                job["signal_schedule_id"] = digest({
+                                    "provider": {key: value for key, value in provider_spec.items()
+                                                 if key != "confidence_override"},
+                                    "input_hash": input_hash,
+                                    "scenario_id": scenario_name,
+                                    "subject_id": str(row["subject_id"]),
+                                    "sampling_batch": batch_index,
+                                    "replicate_id": replicate,
+                                    "seed": seed,
+                                }) if shared_schedule else None
+                                if shared_schedule and previous is not None:
+                                    previous_provider = previous["configuration"]["provider"]
+                                    job["signal_schedule_id"] = digest({**{key: job[key] for key in ("scenario_id", "subject_id", "sampling_batch", "replicate_id")},
+                                        "provider": {key: value for key, value in previous_provider.items() if key != "confidence_override"},
+                                        "input_hash": input_hash, "seed": seed})
+                                job_id = digest(job)
+                                if job_id not in scheduled:
+                                    scheduled.add(job_id)
+                                    yield row, condition, job, job_id
+
+                    def run_job(item):
+                        row, condition, job, job_id = item
+                        path = output / "trajectories" / (job_id + ".json")
+                        if path.exists() and resume:
+                            existing = json.loads(path.read_text(encoding="utf-8"))
+                            if existing.get("status") == "success":
+                                if existing.get("configuration_hash") != identity:
+                                    raise ValueError("Completed result has a different configuration hash")
+                                return "skipped", None, None
+                            if existing.get("status") == "failure" and not recovery["retry_failed"]:
+                                return "failed", None, None
                         calibration_result = cohort_result
                         setup_error = cohort_error
-                        provider = live_provider
+                        provider = getattr(provider_local, 'live', None)
                         if setup_error is None and provider is None:
                             try:
                                 provider = _provider({**config, "provider": provider_spec}, scenario_name, scenario, base,
                                                      allow_live, _ledger, replay_records)
                                 if provider_spec["provider_type"] in LIVE_TYPES:
-                                    live_provider = provider
+                                    provider_local.live = provider
                             except Exception as exc:
                                 setup_error = exc
                         if provider is not None and calibration_config.get("enabled") and cohort_result is None:
@@ -408,262 +496,239 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                             except SignalProviderError as exc:
                                 calibration_result = {"matched": False, "calibration_status": "unmatched",
                                                       "reason": exc.provider_error_type}
-                        for condition in plan["conditions"]:
-                            job = {"subject_id": str(row["subject_id"]), "scenario_id": scenario_name,
-                                   "model_label": config["experiment"].get("model_label"),
-                                   "model_id": provider_spec.get("model_id") or provider_spec.get("expected_model_id"),
-                                   "conflict_level": scenario.get("conflict_level", "custom"),
-                                   "task_hash": scenario_hash,
-                                   "prior_group": str(row["prior_group"]),
-                                   "calibration_target": calibration_config.get("target"),
-                                   "sampling_batch": batch_index, "replicate_id": replicate, "condition": condition,
-                                   "parameters": parameters, "signal_trace_id": "pending", "random_seed": seed}
-                            provider_kind = provider_spec["provider_type"]
-                            shared_schedule = provider_kind in {"mock", "replay"}
-                            job["pair_basis"] = (
-                                "shared_signal_schedule" if shared_schedule
-                                else "shared_subject_task_randomization"
-                            )
-                            job["signal_schedule_id"] = digest({
-                                "provider": {key: value for key, value in provider_spec.items()
-                                             if key != "confidence_override"},
-                                "input_hash": input_hash,
-                                "scenario_id": scenario_name,
-                                "subject_id": str(row["subject_id"]),
-                                "sampling_batch": batch_index,
-                                "replicate_id": replicate,
-                                "seed": seed,
-                            }) if shared_schedule else None
-                            if shared_schedule and previous is not None:
-                                previous_provider = previous["configuration"]["provider"]
-                                job["signal_schedule_id"] = digest({**{key: job[key] for key in ("scenario_id", "subject_id", "sampling_batch", "replicate_id")},
-                                    "provider": {key: value for key, value in previous_provider.items() if key != "confidence_override"},
-                                    "input_hash": input_hash, "seed": seed})
-                            job_id = digest(job)
-                            path = output / "trajectories" / (job_id + ".json")
-                            if path.exists() and resume:
-                                existing = json.loads(path.read_text(encoding="utf-8"))
-                                if existing.get("status") == "success":
-                                    if existing.get("configuration_hash") != identity:
-                                        raise ValueError("Completed result has a different configuration hash")
-                                    skipped += 1
-                                    continue
-                                if existing.get("status") == "failure" and not recovery["retry_failed"]:
-                                    failed += 1
-                                    continue
-                            if setup_error is not None:
-                                provider_details = {}
-                                if isinstance(setup_error, SignalProviderError):
-                                    provider_details = {"provider_error_type": setup_error.provider_error_type,
-                                                        "status_code": setup_error.status_code}
-                                atomic_json(path, {"job": job, "configuration_hash": identity, "status": "failure",
-                                    "stop_reason": "provider_failure" if isinstance(setup_error, SignalProviderError)
-                                        else "invalid_configuration", "error_type": type(setup_error).__name__,
-                                    **provider_details})
-                                failed += 1
-                                continue
-                            a, e, u, coupling, feedback_enabled, condition_noise_scale = condition_settings(condition)
-                            current = replace(base, use_ai_attention=a, use_ai_evaluation=e,
-                                              use_ai_uncertainty=u, coupling_mode=coupling,
-                                              experiment_mode=condition if condition in {
-                                                  "human_only", "attention_only", "evaluation_only"} else "full_ai",
-                                              feedback_enabled=feedback_enabled,
-                                              fixed_initial_feedback=condition == "strict_dual_path_feedback_fixed",
-                                              fixed_ai_evaluation=condition == "dynamic_attention_fixed_evaluation",
-                                              noise_scale=base.noise_scale if condition_noise_scale is None
-                                              else condition_noise_scale)
-                            use_calibration = condition in CALIBRATED_CONDITIONS or (
-                                not set(config["experiment"].get("conditions", [])) & set(E1_PAIRED[1:])
-                                and condition != "human_only")
-                            if use_calibration and calibration_result and calibration_result["matched"]:
-                                current = replace(current, lambda_h=calibration_result["lambda_h"],
-                                                  beta_0=calibration_result["beta_0"])
-                            if use_calibration and calibration_result and not calibration_result["matched"]:
-                                artifact = {"job": job, "configuration_hash": identity,
-                                            "status": "calibration_unmatched",
-                                            "calibration": calibration_result}
-                                validate_artifact(artifact)
-                                atomic_json(path, artifact)
-                                failed += 1
-                                continue
-                            def noise(round_t, size):
-                                return random_stream(seed, "process_noise", job["subject_id"], scenario_name,
-                                                     batch_index, replicate, round_t).normal(size=size)
-                            partial = []
-                            def observe(step, signal):
-                                if archive_mode == "full":
-                                    partial.append({"state": step, "signal": signal})
-                                elif archive_mode == "signals_only":
-                                    partial.append({"signal": signal})
-                            journal = RoundJournal(output / "round_checkpoints" / job_id, {
-                                "job_id": job_id, "run_id": _ledger.run_id, "configuration_hash": identity,
-                                "experiment_id": plan["experiment"], "job": job.copy(),
-                                "lambda_h": current.lambda_h, "beta_0": current.beta_0,
-                                "mechanisms": [a, e, u], "coupling_mode": coupling,
-                                "feedback_mode": current.feedback_mode, "uncertainty_mode": current.uncertainty_mode,
-                            }, recovery["checkpoint_interval_rounds"])
-                            restored = journal.load() if resume else None
-                            if journal.damaged_tail:
-                                from .token_budget import utc_timestamp
-                                (journal.path / journal.damaged_tail).rename(journal.path / (journal.damaged_tail + ".damaged"))
-                                atomic_json(journal.path / "recovery_event.json", {"timestamp": utc_timestamp(),
-                                    "damaged_tail": journal.damaged_tail, "last_completed_round": journal.last})
-                            def progress(status):
-                                from .token_budget import utc_timestamp
-                                atomic_json(_ledger.progress_root / "progress.json", {
-                                    "status": status, "job_id": job_id, "job": journal.identity["job"],
-                                    "run_id": _ledger.run_id, "timestamp": utc_timestamp(),
-                                    "last_completed_round": journal.last, "maximum_rounds": current.max_rounds,
-                                    "completed_trajectories": _ledger.completed_jobs, "total_trajectories": _ledger.total_jobs,
-                                    "usage": dict(_ledger.totals)})
-                            def commit_round(step, signal, engine):
-                                last = journal.last
-                                journal.stage(step, signal, engine)
-                                if last != journal.last:
-                                    progress("running")
-                            def check_stop():
-                                check_disk(_ledger.progress_root)
-                                return (_ledger.progress_root / ".stop_run").exists() or project_path(current.stop_signal_file).is_file()
-                            progress("running")
-                            try:
-                                skip_signals = config.get("signal_request_strategy") == "required_signals_only" and not (a or e or u)
-                                set_request_context(provider, {**job, "experiment": plan["experiment"]})
-                                result, trajectory, signals = run_single_subject_simulation(
-                                    row, scenario, current, output, UnusedSignals(scenario) if skip_signals else provider,
-                                    paired_noise=None if plan["experiment"] == "e0" else noise,
-                                    round_observer=observe, validate_state=True,
-                                    cancel_check=check_stop, resume_state=restored, checkpoint_callback=commit_round,
-                                    intervention_diagnostics=bool(archive_mode == "full" or calibration_result or config.get(
-                                        "logging", {}).get("intervention_diagnostics", False)),
-                                    extend_trajectory=bool(calibration_config.get("budget_rounds") or config.get(
-                                        "logging", {}).get("counterfactual_extension", False)))
-                                realized_trace = digest([{
-                                    "A_t_ai": signal["A_t_ai"],
-                                    "M_t_ai": signal["M_t_ai"],
-                                    "Q_t_ai": signal.get("llm_audit", {}).get(
-                                        "confidence_override", {}).get("original", signal["Q_t_ai"]),
-                                } for signal in signals])
-                                source_type = provider_spec["provider_type"]
-                                if source_type in {"mock", "replay"}:
-                                    trace_spec = previous["configuration"]["provider"] if previous is not None else provider_spec
-                                    job["signal_trace_id"] = digest({
-                                        "source": {k: v for k, v in trace_spec.items() if k != "confidence_override"},
-                                        "replay_digest": inputs.get("replay"),
-                                    })
-                                else:
-                                    job["signal_trace_id"] = realized_trace
-                                for step, signal in zip(trajectory, signals, strict=True):
-                                    step.update({
-                                        "run_id": _ledger.run_id, "experiment_id": plan["experiment"],
-                                        "model_variant": condition, "scenario_id": scenario_name,
-                                        "sampling_batch": batch_index, "replicate_id": replicate,
-                                        "signal_trace_id": job["signal_trace_id"],
-                                        "configuration_hash": identity, "random_seed": seed,
-                                        "provider_type": config["provider"]["provider_type"],
-                                        "model_id": signal.get("model"),
-                                        "signal_source": signal.get("mode"),
-                                        "W_initial": step["W0_h"], "W_current": step["W_previous"],
-                                        "W_next": step["W_t_h"], "M_current": step["M_previous"],
-                                        "M_next": step["M_t_h"], "M_AI": step["M_t_ai"],
-                                        "Q": step["Q_t_ai"], "A": step["A_t_ai"], "U": step["U_t_h"],
-                                        "S": step["S_t_h"], "V": step["V_t_h"], "P": step["P_t_h"],
-                                        "epsilon": step["epsilon_t"],
-                                        "signal_hash": digest({key: signal[key] for key in ("A_t_ai", "M_t_ai", "Q_t_ai")}),
-                                    })
-                                result.update(stop_reason=result["decision_reason"],
-                                    threshold_reached=result["decision_reason"] == "threshold_reached",
-                                    first_hit_round=result["decision_round"] if result["decision_reason"] == "threshold_reached" else None,
-                                    observed_rounds=sum(not step.get("counterfactual_extension", False) for step in trajectory),
-                                    censored=result["decision_reason"] == "max_rounds_reached")
-                                if result["decision_reason"] == "user_cancelled":
-                                    journal.flush()
-                                    atomic_json(path, {"job": job, "configuration_hash": identity,
-                                                       "status": "cancelled", "stop_reason": "user_cancelled",
-                                                       "result": result, "partial_rounds": partial})
-                                    cancelled += 1
-                                    progress("cancelled")
-                                    return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
-                                        stop_reason="user_cancelled", model_label=config["experiment"].get("model_label"), random_seed=seed)
-                                mechanical = _mechanical(trajectory, current) if plan["experiment"] == "e3" else None
-                                artifact = {"job": job, "configuration_hash": identity, "status": "success",
-                                            "result": result, "calibration": calibration_result, "mechanical": mechanical}
-                                artifact["mechanisms"] = {
-                                    "attention": a, "evaluation": e, "ai_uncertainty": u,
-                                    "coupling": coupling,
-                                    "feedback": ("identity" if not feedback_enabled else
-                                                 "initial" if current.fixed_initial_feedback else current.feedback_mode),
-                                    "uncertainty": current.uncertainty_mode, "process_noise_scale": current.noise_scale,
-                                }
-                                artifact["realized_trace_hash"] = realized_trace
-                                artifact["ai_reference_available"] = not skip_signals
-                                artifact["signal_protocol"] = {
-                                    "mode": "not_requested" if skip_signals else provider_kind,
-                                    "context_mode": provider_spec.get("context_mode", "task_only")
-                                        if provider_kind in LIVE_TYPES else provider_kind,
-                                    "state_source": "synthetic" if config["data"].get("synthetic") else "questionnaire",
-                                    "dynamic_feedback": (provider_kind in LIVE_TYPES and
-                                        provider_spec.get("context_mode", "task_only") != "task_only" and not skip_signals)}
-                                artifact["applied_parameters"] = {"lambda_h": current.lambda_h, "beta_0": current.beta_0}
-                                artifact["archive_mode"] = archive_mode
-                                if archive_mode == "full" and config.get("logging", {}).get("save_trajectory", True):
-                                    artifact["trajectory"], artifact["signals"] = trajectory, signals
-                                elif archive_mode == "signals_only":
-                                    artifact["signal_records"] = [{**signal, "counterfactual_extension": step.get(
-                                        "counterfactual_extension", False)} for signal, step in zip(signals, trajectory, strict=True)]
-                                if provider_kind == "replay":
-                                    for signal in signals:
-                                        metadata = signal.get("llm_audit", {}).get("replay_metadata", {})
-                                        sources = metadata.get("source_usage") or [{}]
-                                        for source in sources:
-                                            _ledger.note_reuse({**job, "round_t": signal["round_t"], "experiment_id": plan["experiment"]},
-                                                               source, "replay")
-                                validate_artifact(artifact)
-                                atomic_json(path, artifact)
-                                completed += 1
-                                _ledger.completed_jobs += 1
-                                progress("completed")
-                                shutil.rmtree(journal.path, ignore_errors=True)
-                            except KeyboardInterrupt:
+                        if setup_error is not None:
+                            provider_details = {}
+                            if isinstance(setup_error, SignalProviderError):
+                                provider_details = {"provider_error_type": setup_error.provider_error_type,
+                                                    "status_code": setup_error.status_code}
+                            atomic_json(path, {"job": job, "configuration_hash": identity, "status": "failure",
+                                "stop_reason": "provider_failure" if isinstance(setup_error, SignalProviderError)
+                                    else "invalid_configuration", "error_type": type(setup_error).__name__,
+                                **provider_details})
+                            return "failed", None, None
+                        a, e, u, coupling, feedback_enabled, condition_noise_scale = condition_settings(condition)
+                        current = replace(base, use_ai_attention=a, use_ai_evaluation=e,
+                                          use_ai_uncertainty=u, coupling_mode=coupling,
+                                          experiment_mode=condition if condition in {
+                                              "human_only", "attention_only", "evaluation_only"} else "full_ai",
+                                          feedback_enabled=feedback_enabled,
+                                          fixed_initial_feedback=condition == "strict_dual_path_feedback_fixed",
+                                          fixed_ai_evaluation=condition == "dynamic_attention_fixed_evaluation",
+                                          noise_scale=base.noise_scale if condition_noise_scale is None
+                                          else condition_noise_scale)
+                        use_calibration = condition in CALIBRATED_CONDITIONS or (
+                            not set(config["experiment"].get("conditions", [])) & set(E1_PAIRED[1:])
+                            and condition != "human_only")
+                        if use_calibration and calibration_result and calibration_result["matched"]:
+                            current = replace(current, lambda_h=calibration_result["lambda_h"],
+                                              beta_0=calibration_result["beta_0"])
+                        if use_calibration and calibration_result and not calibration_result["matched"]:
+                            artifact = {"job": job, "configuration_hash": identity,
+                                        "status": "calibration_unmatched",
+                                        "calibration": calibration_result}
+                            validate_artifact(artifact)
+                            atomic_json(path, artifact)
+                            return "failed", None, None
+                        def noise(round_t, size):
+                            return random_stream(seed, "process_noise", job["subject_id"], scenario_name,
+                                                 batch_index, replicate, round_t).normal(size=size)
+                        partial = []
+                        def observe(step, signal):
+                            if archive_mode == "full":
+                                partial.append({"state": step, "signal": signal})
+                            elif archive_mode == "signals_only":
+                                partial.append({"signal": signal})
+                        journal = RoundJournal(output / "round_checkpoints" / job_id, {
+                            "job_id": job_id, "run_id": _ledger.run_id, "configuration_hash": identity,
+                            "experiment_id": plan["experiment"], "job": job.copy(),
+                            "lambda_h": current.lambda_h, "beta_0": current.beta_0,
+                            "mechanisms": [a, e, u], "coupling_mode": coupling,
+                            "feedback_mode": current.feedback_mode, "uncertainty_mode": current.uncertainty_mode,
+                        }, recovery["checkpoint_interval_rounds"])
+                        restored = journal.load() if resume else None
+                        if journal.damaged_tail:
+                            from .token_budget import utc_timestamp
+                            (journal.path / journal.damaged_tail).rename(journal.path / (journal.damaged_tail + ".damaged"))
+                            atomic_json(journal.path / "recovery_event.json", {"timestamp": utc_timestamp(),
+                                "damaged_tail": journal.damaged_tail, "last_completed_round": journal.last})
+                        def progress(status):
+                            from .token_budget import utc_timestamp
+                            _ledger.write_progress(output, {
+                                "status": status, "job_id": job_id, "job": journal.identity["job"],
+                                "run_id": _ledger.run_id, "timestamp": utc_timestamp(),
+                                "last_completed_round": journal.last, "maximum_rounds": current.max_rounds,
+                                "completed_trajectories": _ledger.completed_jobs, "total_trajectories": _ledger.total_jobs,
+                                "usage": _ledger.usage_snapshot()})
+                        def commit_round(step, signal, engine):
+                            last = journal.last
+                            journal.stage(step, signal, engine)
+                            if last != journal.last:
+                                progress("running")
+                        def check_stop():
+                            check_disk(_ledger.progress_root)
+                            return (_ledger.stop_event.is_set()
+                                    or (_ledger.progress_root / ".stop_run").exists()
+                                    or project_path(current.stop_signal_file).is_file())
+                        progress("running")
+                        try:
+                            skip_signals = config.get("signal_request_strategy") == "required_signals_only" and not (a or e or u)
+                            context = {**job, "experiment": plan["experiment"]}
+                            if "execution_mode" in config:
+                                context["execution_mode"] = plan["execution_mode"]
+                            set_request_context(provider, context)
+                            result, trajectory, signals = run_single_subject_simulation(
+                                row, scenario, current, output, UnusedSignals(scenario) if skip_signals else provider,
+                                paired_noise=None if plan["experiment"] == "e0" else noise,
+                                round_observer=observe, validate_state=True,
+                                cancel_check=check_stop, resume_state=restored, checkpoint_callback=commit_round,
+                                intervention_diagnostics=bool(archive_mode == "full" or calibration_result or config.get(
+                                    "logging", {}).get("intervention_diagnostics", False)),
+                                extend_trajectory=bool(calibration_config.get("budget_rounds") or config.get(
+                                    "logging", {}).get("counterfactual_extension", False)))
+                            realized_trace = digest([{
+                                "A_t_ai": signal["A_t_ai"],
+                                "M_t_ai": signal["M_t_ai"],
+                                "Q_t_ai": signal.get("llm_audit", {}).get(
+                                    "confidence_override", {}).get("original", signal["Q_t_ai"]),
+                            } for signal in signals])
+                            source_type = provider_spec["provider_type"]
+                            if source_type in {"mock", "replay"}:
+                                trace_spec = previous["configuration"]["provider"] if previous is not None else provider_spec
+                                job["signal_trace_id"] = digest({
+                                    "source": {k: v for k, v in trace_spec.items() if k != "confidence_override"},
+                                    "replay_digest": inputs.get("replay"),
+                                })
+                            else:
+                                job["signal_trace_id"] = realized_trace
+                            for step, signal in zip(trajectory, signals, strict=True):
+                                step.update({
+                                    "run_id": _ledger.run_id, "experiment_id": plan["experiment"],
+                                    "model_variant": condition, "scenario_id": scenario_name,
+                                    "sampling_batch": batch_index, "replicate_id": replicate,
+                                    "signal_trace_id": job["signal_trace_id"],
+                                    "configuration_hash": identity, "random_seed": seed,
+                                    "provider_type": config["provider"]["provider_type"],
+                                    "model_id": signal.get("model"),
+                                    "signal_source": signal.get("mode"),
+                                    "W_initial": step["W0_h"], "W_current": step["W_previous"],
+                                    "W_next": step["W_t_h"], "M_current": step["M_previous"],
+                                    "M_next": step["M_t_h"], "M_AI": step["M_t_ai"],
+                                    "Q": step["Q_t_ai"], "A": step["A_t_ai"], "U": step["U_t_h"],
+                                    "S": step["S_t_h"], "V": step["V_t_h"], "P": step["P_t_h"],
+                                    "epsilon": step["epsilon_t"],
+                                    "signal_hash": digest({key: signal[key] for key in ("A_t_ai", "M_t_ai", "Q_t_ai")}),
+                                })
+                            result.update(stop_reason=result["decision_reason"],
+                                threshold_reached=result["decision_reason"] == "threshold_reached",
+                                first_hit_round=result["decision_round"] if result["decision_reason"] == "threshold_reached" else None,
+                                observed_rounds=sum(not step.get("counterfactual_extension", False) for step in trajectory),
+                                censored=result["decision_reason"] == "max_rounds_reached")
+                            if result["decision_reason"] == "user_cancelled":
                                 journal.flush()
-                                progress("interrupted")
-                                return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
-                                    stop_reason="interrupted", model_label=config["experiment"].get("model_label"), random_seed=seed)
-                            except BudgetExhausted as exc:
-                                journal.flush()
-                                progress("budget_exhausted")
                                 atomic_json(path, {"job": job, "configuration_hash": identity,
-                                    "status": "budget_exhausted", "stop_reason": "budget_exhausted",
-                                    "budget_reason": str(exc), "budget_scope": exc.scope, "partial_rounds": partial})
-                                return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
-                                                   stop_reason="budget_exhausted", budget_scope=exc.scope,
-                                                   model_label=config["experiment"].get("model_label"), random_seed=seed)
-                            except UnknownRequest as exc:
-                                journal.flush()
-                                progress("request_outcome_unknown")
-                                atomic_json(path, {"job": job, "configuration_hash": identity,
-                                    "status": "request_outcome_unknown", "stop_reason": "request_outcome_unknown", "reason": str(exc)})
-                                if exc.policy != "skip_affected_trajectory":
-                                    return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
-                                        stop_reason="request_outcome_unknown", model_label=config["experiment"].get("model_label"), random_seed=seed)
-                                failed += 1
-                            except OSError:
-                                raise
-                            except Exception as exc:
-                                journal.flush()
-                                progress("failed")
-                                provider_details = {}
-                                if isinstance(exc, SignalProviderError):
-                                    provider_details = {"provider_error_type": exc.provider_error_type,
-                                                        "status_code": exc.status_code}
-                                failure_artifact = {"job": job, "configuration_hash": identity, "status": "failure",
-                                    "stop_reason": "provider_failure" if isinstance(exc, SignalProviderError) else "invalid_state",
-                                    "error_type": type(exc).__name__, "partial_rounds": partial, **provider_details}
-                                validate_artifact(failure_artifact)
-                                if isinstance(exc, SignalProviderError) and exc.code:
-                                    failure_artifact["provider_error_code"] = exc.code
-                                atomic_json(path, failure_artifact)
-                                failed += 1
-    return _report_run(output, plan, _ledger, completed, failed, skipped, cancelled,
+                                                   "status": "cancelled", "stop_reason": "user_cancelled",
+                                                   "result": result, "partial_rounds": partial})
+                                progress("cancelled")
+                                return "cancelled", "user_cancelled", None
+                            mechanical = _mechanical(trajectory, current) if plan["experiment"] == "e3" else None
+                            artifact = {"job": job, "configuration_hash": identity, "status": "success",
+                                        "execution_mode": plan["execution_mode"],
+                                        "result": result, "calibration": calibration_result, "mechanical": mechanical}
+                            artifact["mechanisms"] = {
+                                "attention": a, "evaluation": e, "ai_uncertainty": u,
+                                "coupling": coupling,
+                                "feedback": ("identity" if not feedback_enabled else
+                                             "initial" if current.fixed_initial_feedback else current.feedback_mode),
+                                "uncertainty": current.uncertainty_mode, "process_noise_scale": current.noise_scale,
+                            }
+                            artifact["realized_trace_hash"] = realized_trace
+                            artifact["ai_reference_available"] = not skip_signals
+                            artifact["signal_protocol"] = {
+                                "mode": "not_requested" if skip_signals else provider_kind,
+                                "context_mode": provider_spec.get("context_mode", "task_only")
+                                    if provider_kind in LIVE_TYPES else provider_kind,
+                                "state_source": "synthetic" if config["data"].get("synthetic") else "questionnaire",
+                                "dynamic_feedback": (provider_kind in LIVE_TYPES and
+                                    provider_spec.get("context_mode", "task_only") != "task_only" and not skip_signals)}
+                            artifact["applied_parameters"] = {"lambda_h": current.lambda_h, "beta_0": current.beta_0}
+                            artifact["archive_mode"] = archive_mode
+                            if archive_mode == "full" and config.get("logging", {}).get("save_trajectory", True):
+                                artifact["trajectory"], artifact["signals"] = trajectory, signals
+                            elif archive_mode == "signals_only":
+                                artifact["signal_records"] = [{**signal, "counterfactual_extension": step.get(
+                                    "counterfactual_extension", False)} for signal, step in zip(signals, trajectory, strict=True)]
+                            if provider_kind == "replay":
+                                _ledger.note_reuses(
+                                    ({**job, "round_t": signal["round_t"], "experiment_id": plan["experiment"]}, source, "replay")
+                                    for signal in signals for source in (
+                                        signal.get("llm_audit", {}).get("replay_metadata", {}).get("source_usage") or [{}]
+                                    )
+                                )
+                            validate_artifact(artifact)
+                            atomic_json(path, artifact)
+                            _ledger.finish_job()
+                            progress("completed")
+                            shutil.rmtree(journal.path, ignore_errors=True)
+                            return "completed", None, None
+                        except KeyboardInterrupt:
+                            journal.flush()
+                            progress("interrupted")
+                            return "cancelled", "interrupted", None
+                        except BudgetExhausted as exc:
+                            journal.flush()
+                            progress("budget_exhausted")
+                            atomic_json(path, {"job": job, "configuration_hash": identity,
+                                "status": "budget_exhausted", "stop_reason": "budget_exhausted",
+                                "budget_reason": str(exc), "budget_scope": exc.scope, "partial_rounds": partial})
+                            return None, "budget_exhausted", exc.scope
+                        except UnknownRequest as exc:
+                            journal.flush()
+                            progress("request_outcome_unknown")
+                            atomic_json(path, {"job": job, "configuration_hash": identity,
+                                "status": "request_outcome_unknown", "stop_reason": "request_outcome_unknown", "reason": str(exc)})
+                            if exc.policy != "skip_affected_trajectory":
+                                return None, "request_outcome_unknown", None
+                            return "failed", None, None
+                        except ModelPaused:
+                            journal.flush()
+                            return None, "model_paused", "model"
+                        except RunStopped:
+                            journal.flush()
+                            return "cancelled", "user_cancelled", None
+                        except OSError:
+                            raise
+                        except Exception as exc:
+                            journal.flush()
+                            progress("failed")
+                            provider_details = {}
+                            if isinstance(exc, SignalProviderError):
+                                provider_details = {"provider_error_type": exc.provider_error_type,
+                                                    "status_code": exc.status_code}
+                            failure_artifact = {"job": job, "configuration_hash": identity, "status": "failure",
+                                "stop_reason": "provider_failure" if isinstance(exc, SignalProviderError) else "invalid_state",
+                                "error_type": type(exc).__name__, "partial_rounds": partial, **provider_details}
+                            validate_artifact(failure_artifact)
+                            if isinstance(exc, SignalProviderError) and exc.code:
+                                failure_artifact["provider_error_code"] = exc.code
+                            atomic_json(path, failure_artifact)
+                            return "failed", None, None
+                    stop = (None, None)
+                    def stopping():
+                        return _ledger.stop_event.is_set() or stop[0] is not None or model_label in _ledger.paused_models
+
+                    for _, (status, reason, scope) in run_jobs(jobs(), run_job, workers, _ledger.stop_event, should_stop=stopping):
+                        if status:
+                            counts[status] += 1
+                        if reason and (stop[0] is None or scope == "global"):
+                            stop = reason, scope
+                            if _stops_run(reason, scope):
+                                _ledger.stop_event.set()
+                    if stop[0] or model_label in _ledger.paused_models or _ledger.stop_event.is_set():
+                        reason, scope = stop if stop[0] else (("model_paused", "model") if model_label in _ledger.paused_models
+                                                              else ("user_cancelled", None))
+                        return _report_run(output, plan, _ledger, **counts, stop_reason=reason, budget_scope=scope,
+                                           model_label=config["experiment"].get("model_label"), random_seed=seed)
+    return _report_run(output, plan, _ledger, **counts,
                        model_label=config["experiment"].get("model_label"), random_seed=seed)
 
 
@@ -673,7 +738,12 @@ def _report_children(plan, ledger, name, children):
     stopped = any(child.get("stop_reason") == "budget_exhausted" for child in children.values())
     stop = next((child["stop_reason"] for child in children.values() if child.get("stop_reason") in
                  {"user_cancelled", "interrupted", "request_outcome_unknown"}), None)
-    scope = "global" if any(child.get("budget_scope") == "global" for child in children.values()) else "model" if stopped else None
+    scope = "global" if any(child.get("budget_scope") == "global" for child in children.values()) else (
+        "model" if any(child.get("budget_scope") == "model" for child in children.values()) else None)
+    if scope == "global":
+        stop = "budget_exhausted"
+    elif stop is None and any(child.get("stop_reason") == "model_paused" for child in children.values()):
+        stop = "model_paused"
     return {name: children, **_report_run(Path(plan["output_path"]), plan, ledger, **result,
             stop_reason=stop or ("budget_exhausted" if stopped else None), budget_scope=scope,
             random_seed=plan.get("random_seed") if name == "models" else None)}
@@ -683,8 +753,10 @@ def _report_run(output, plan, ledger, completed, failed, skipped, cancelled, sto
                 model_label=None, random_seed=None):
     checkpoint = {"completed_trajectories": completed + skipped,
                   "pending_trajectories": plan["estimated_trajectories"] - completed - skipped - failed,
-                  "stop_reason": stop_reason, "budget_scope": budget_scope, "run_id": ledger.run_id}
+        "stop_reason": stop_reason, "budget_scope": budget_scope, "run_id": ledger.run_id,
+        "execution_mode": plan["execution_mode"]}
     atomic_json(output / "checkpoint.json", checkpoint)
     ledger.write_reports(output, plan["token_budget"], **checkpoint, model_label=model_label, random_seed=random_seed)
     return {"completed": completed, "failed": failed, "skipped": skipped, "cancelled": cancelled,
-            "output": str(output), "stop_reason": stop_reason, "budget_scope": budget_scope, "run_id": ledger.run_id}
+            "output": str(output), "stop_reason": stop_reason, "budget_scope": budget_scope, "run_id": ledger.run_id,
+            "execution_mode": plan["execution_mode"]}

@@ -4,6 +4,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import os
+from email.utils import parsedate_to_datetime
+import random
+import time
 from typing import Mapping
 from urllib.parse import urlsplit
 
@@ -11,7 +14,7 @@ import numpy as np
 
 from .research_data import digest
 from .rate_limit import wait_for_rate_limit
-from .token_budget import BudgetExhausted, RequestLedger, UnknownRequest, normalize_usage
+from .token_budget import BudgetExhausted, ModelPaused, RequestLedger, RunStopped, UnknownRequest, normalize_usage
 from .runtime_archive import redact
 from .structured_signals import SignalOutputError, check_signal, decode_signal, output_parameters
 
@@ -19,8 +22,25 @@ LIVE_TYPES = {"openai_compatible", "deepseek", "minimax_openai", "minimax_anthro
 SIGNAL_KEYS = ("A_t_ai", "M_t_ai", "Q_t_ai")
 
 
+def retry_delay(error, attempt):
+    headers = getattr(getattr(error, "response", None), "headers", {})
+    value = headers.get("Retry-After")
+    try:
+        delay = float(value)
+    except (ValueError, TypeError):
+        try:
+            delay = parsedate_to_datetime(value).timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError):
+            delay = 0
+    if not np.isfinite(delay):
+        delay = 0
+    return max(delay, min(30, .5 * 2 ** min(attempt, 6))) + random.uniform(0, .25)
+
+
 def check_context(spec, state_source):
     mode = spec.get("context_mode", "task_only")
+    if spec.get("state_source", state_source) != state_source:
+        raise ValueError("Provider state_source must match the experiment data source")
     endpoint = urlsplit(spec["base_url"])
     port = endpoint.port
     if port == 0:
@@ -127,7 +147,7 @@ class CheckedProvider:
             audit.setdefault("validated_signal", clean)
             validated["_audit"] = audit
             return validated
-        except (BudgetExhausted, UnknownRequest, OSError):
+        except (BudgetExhausted, ModelPaused, RunStopped, UnknownRequest, OSError):
             raise
         except Exception as exc:
             code = getattr(exc, "code", None)
@@ -250,9 +270,10 @@ class ReplayProvider:
 
     def generate_ai_signals(self, subject_state, round_t):
         key = (str(subject_state["subject_id"]), self.scenario_id, str(round_t), self.source_id, self.trace_id)
-        if key not in self.records:
+        from .signal_bank import replay_record
+        record = replay_record(self.records, key)
+        if record is None:
             raise KeyError(f"Missing replay signal: {key}")
-        record = self.records[key]
         if record.get("generation_status", record.get("status", "success")) != "success":
             raise ValueError(f"Replay signal is not successful: {key}")
         return {"A_t_ai": record["A_t_ai"], "M_t_ai": record["M_t_ai"], "Q_t_ai": record["Q_t_ai"],
@@ -294,8 +315,11 @@ class OpenAICompatibleProvider:
     def generate_ai_signals(self, subject_state, round_t):
         options = [option["name"] for option in self.scenario["options"]]
         attributes = self.scenario["attribute_names"]
-        state = {key: np.asarray(subject_state[key]).tolist() for key in
-                 ("attribute_profile", "W_t_h", "M_t_h", "P_t_h", "U_t_h")}
+        arrays = {key: np.asarray(subject_state[key]) for key in
+                  ("attribute_profile", "W_t_h", "M_t_h", "P_t_h", "U_t_h")}
+        if self.context_mode == "synthetic_closed_loop":
+            arrays = {key: np.round(value, 3) for key, value in arrays.items()}
+        state = {key: value.tolist() for key, value in arrays.items()}
         context = json.dumps({"options": self.scenario["options"], "attributes": attributes, "state": state},
                              ensure_ascii=False)
         requests = []
@@ -352,13 +376,16 @@ class OpenAICompatibleProvider:
                 originals.update(event.get("original_signal", event["accepted_signal"]))
                 self.ledger.note_reuse(identity, event, "cached_response_reuse")
                 requests.append({**audit, "signal_type": signal_type, "reused_attempt": event["attempt"],
-                                 "request_id": event.get("request_id"),
+                                 "request_id": event.get("request_id"), "total_tokens": event.get("total_tokens"),
                                  "request_count": 0, "request_latency": 0.0})
                 return event["accepted_signal"]
             network_left = self.spec.get("max_retries", 2)
             format_left = self.spec.get("format_retries", 0)
             for attempt in range(network_left + format_left + 1):
-                wait_for_rate_limit(self.spec["base_url"] + "/" + self.spec["model_id"], self.spec.get("requests_per_minute"))
+                model = identity["model_label"]
+                self.ledger.check_dispatch(model)
+                rpm = self.spec.get("requests_per_minute", self.ledger.settings.get("requests_per_minute"))
+                wait_for_rate_limit((self.ledger.run_id, model), rpm)
                 budget_spec = {k: v for k, v in self.spec.items() if k != "max_tokens"}
                 cap = request_options.get("max_tokens", request_options.get("max_completion_tokens"))
                 if cap is not None:
@@ -367,17 +394,18 @@ class OpenAICompatibleProvider:
                     budget_spec["deployment_mode"] = "local"
                 strict = self.ledger.settings.get("strict") or self.spec.get("token_budget", {}).get("strict")
                 input_floor = len(prompt.encode("utf-8")) + len(json.dumps(structure).encode("utf-8")) + 64 if strict else 0
-                ticket = self.ledger.reserve({**identity, "cache_key": cache_key}, budget_spec,
-                                             signal_type, attempt, input_floor=input_floor, prepare=True)
                 usage = normalize_usage(None, anthropic=self.anthropic)
                 raw, parsed, finish = None, None, None
                 details = {"actual_prompt": prompt}
-                ticket = self.ledger.dispatch(ticket)
                 try:
-                    if self.anthropic:
-                        response = self.client.messages.create(**request_options)
-                    else:
-                        response = self.client.chat.completions.create(**request_options)
+                    with self.ledger.request_slots:
+                        ticket = self.ledger.reserve({**identity, "cache_key": cache_key}, budget_spec,
+                                                     signal_type, attempt, input_floor=input_floor, prepare=True)
+                        ticket = self.ledger.dispatch(ticket)
+                        if self.anthropic:
+                            response = self.client.messages.create(**request_options)
+                        else:
+                            response = self.client.chat.completions.create(**request_options)
                     report = getattr(response, "usage", None)
                     usage = normalize_usage(report.model_dump() if report is not None else None, anthropic=self.anthropic,
                         source="local_server" if budget_spec.get("deployment_mode") == "local" else "provider")
@@ -402,6 +430,8 @@ class OpenAICompatibleProvider:
                     parsed = decode_signal(raw)
                     accepted, repair = check_signal(parsed, len(options), len(attributes), signal_type,
                                                    repair=self.spec.get("numeric_policy") == "clip_normalize")
+                except (BudgetExhausted, ModelPaused, RunStopped, UnknownRequest, OSError):
+                    raise
                 except Exception as exc:
                     code = getattr(exc, "code", None) or ("timeout" if "timeout" in type(exc).__name__.lower() else "provider_error")
                     details.update(raw_response_text=raw, finish_reason=finish,
@@ -426,6 +456,9 @@ class OpenAICompatibleProvider:
                     if network_left and (status in {408, 409, 429} or isinstance(status, int) and status >= 500
                                          or type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}):
                         network_left -= 1
+                        if status == 429 or isinstance(status, int) and status >= 500:
+                            if self.ledger.stop_event.wait(retry_delay(exc, attempt)):
+                                raise RunStopped("Run stopped during retry backoff") from exc
                         continue
                     raise
                 else:

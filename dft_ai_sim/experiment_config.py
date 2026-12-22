@@ -135,10 +135,13 @@ def validate_config(config):
         raise ValueError("Configuration must be a JSON object")
     allowed = {"experiment", "data", "simulation", "sampling", "scenarios", "provider",
                "calibration", "parameters", "logging", "analysis", "output", "replicates",
-               "stage", "random_seeds", "budget", "signals", "signal_request_strategy", "archiving", "recovery"}
+               "stage", "random_seeds", "budget", "signals", "signal_request_strategy", "archiving", "recovery",
+               "execution_mode"}
     unknown = set(config) - allowed
     if unknown:
         raise ValueError(f"Unknown top-level fields: {sorted(unknown)}")
+    if config.get("execution_mode", "live") not in {"live", "signal_bank_replay"}:
+        raise ValueError("execution_mode must be live or signal_bank_replay")
     experiment = config.get("experiment", {})
     if not isinstance(experiment, dict) or set(experiment) - {
         "id", "conditions", "model_label", "reference_manifest", "protocol"
@@ -235,13 +238,13 @@ def validate_config(config):
                                "generation_mode", "top_p", "max_tokens", "seed",
                                "requests_per_minute", "concurrency"}
     live_fields = {"provider_type", "model_id", "base_url", "api_key_env", "timeout", "max_retries",
-                   "temperature", "generation_mode", "top_p", "max_tokens", "seed", "context_mode",
+                   "temperature", "generation_mode", "top_p", "max_tokens", "seed", "context_mode", "state_source",
                    "requests_per_minute", "concurrency", "capabilities", "reasoning_effort", "thinking",
                    "allow_local_state", "model_label", "model_family", "model_version", "deployment_mode",
                    "structured_output_mode", "reasoning_settings", "max_concurrency", "token_budget",
                    "unsupported_parameter_policy", "numeric_policy", "format_retries", "output_limit_field"}
     replay_identity = {"expected_model_id", "expected_model_version", "expected_prompt_version",
-                       "expected_generation_mode", "expected_generation_settings_hash"}
+                       "expected_generation_mode", "expected_generation_settings_hash", "expected_bank_sha256"}
     allowed_provider_fields |= live_fields | replay_identity
     if set(provider) - allowed_provider_fields:
         raise ValueError("Unknown provider fields; credentials must be supplied through environment variables")
@@ -312,8 +315,9 @@ def validate_config(config):
                 or any(type(value) is not bool for value in capabilities.values())):
             raise ValueError("Invalid capabilities")
         output_mode(provider)
-        if any(type(provider.get(key, 1)) is not int or provider.get(key, 1) != 1 for key in ("concurrency", "max_concurrency")):
-            raise ValueError("The current experiment runner uses one request at a time")
+        if any(type(provider.get(key, 1)) is not int or not 1 <= provider.get(key, 1) <= 20
+               for key in ("concurrency", "max_concurrency")):
+            raise ValueError("Provider concurrency must be an integer from 1 to 20")
         rpm = provider.get("requests_per_minute")
         if rpm is not None and (isinstance(rpm, bool) or not isinstance(rpm, (int, float))
                                 or not math.isfinite(rpm) or rpm <= 0):
@@ -570,6 +574,7 @@ def make_plan(config):
     budget = estimate_budget({"estimated_trajectories": token_count, "max_rounds_per_trajectory": rounds},
                              config["provider"], {**config.get("budget", {}), **config["provider"].get("token_budget", {})})
     return {"experiment": config["experiment"]["id"], "conditions": conditions, "parameter_combinations": combinations,
+            "execution_mode": config.get("execution_mode", "signal_bank_replay" if config["provider"]["provider_type"] == "replay" else "live"),
             "stage": config.get("stage", "development"), "protocol": config["experiment"].get("protocol"),
             "random_seed": config.get("simulation", {}).get("random_seed", 42),
             "subject_count": subjects, "sample_size": size, "batches": batches, "replicates": replicates,

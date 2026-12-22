@@ -49,6 +49,7 @@ def main(argv=None):
         child = experiments.add_parser(action)
         child.add_argument("--config", required=True)
         child.add_argument("--models-file")
+        child.add_argument("--execution-mode", choices=("live", "signal_bank_replay"))
         child.add_argument("--model", action="append")
         child.add_argument("--scenario", action="append")
         child.add_argument("--condition", action="append")
@@ -81,6 +82,9 @@ def main(argv=None):
         child.add_argument("--config", required=True)
         child.add_argument("--model", action="append")
         child.add_argument("--models-file")
+        child.add_argument("--capture-protocol", choices=("fixed_temporal_sequence", "constant_reference"))
+        child.add_argument("--destination")
+        child.add_argument("--max-global-requests", type=int)
         if action == "capture":
             for flag in ("execute", "allow-live", "resume"):
                 child.add_argument("--" + flag, action="store_true")
@@ -129,12 +133,13 @@ def main(argv=None):
                       ["experiment"]["id"] in (args.package or PACKAGES)}
         elif args.command == "budget":
             config = _select_models(configured(args.config), args.model)
-            if args.capture:
+            plan = make_plan(config)
+            if args.capture or (plan["execution_mode"] == "signal_bank_replay" and plan["requires_live"]):
                 from .signal_bank import signal_plan
                 plan = signal_plan(config)
                 result = plan.get("capture_budget", plan["token_budget"])
             else:
-                result = make_plan(config)["token_budget"]
+                result = plan["token_budget"]
         elif args.command == "usage":
             from .usage_reports import summarize_usage
             result = summarize_usage(project_path(args.output), project_path(args.destination or Path(args.output) / "usage_summary"),
@@ -153,13 +158,20 @@ def main(argv=None):
                            for row in result["coverage"])
                 if args.action == "validate" and gaps:
                     raise ValueError("Signal Bank has missing rounds or is shorter than the requested horizon")
-            elif args.action == "plan":
-                result = signal_plan(_select_models(configured(args.config), args.model))
             else:
-                from .deployment import load_local_environment
-                load_local_environment()
-                result = capture(_select_models(configured(args.config), args.model), execute=args.execute,
-                                 allow_live=args.allow_live, resume=args.resume)
+                config = _select_models(configured(args.config), args.model)
+                if args.capture_protocol:
+                    config["signals"] = {**config.get("signals", {}), "protocol": args.capture_protocol}
+                if args.destination:
+                    config["signals"] = {**config.get("signals", {}), "destination": str(project_path(args.destination))}
+                if args.max_global_requests is not None:
+                    config["budget"] = {**config.get("budget", {}), "max_global_requests": args.max_global_requests}
+                if args.action == "plan":
+                    result = signal_plan(config)
+                else:
+                    from .deployment import load_local_environment
+                    load_local_environment()
+                    result = capture(config, execute=args.execute, allow_live=args.allow_live, resume=args.resume)
         elif args.command == "config":
             config = configured(args.config)
             if config["provider"]["provider_type"] == "multi" and not any(
@@ -171,6 +183,8 @@ def main(argv=None):
                 result = {"valid": True, "resolved_configuration": config, "plan": make_plan(config)}
         elif args.command == "experiments":
             config = _select_models(configured(args.config), args.model)
+            if args.execution_mode:
+                config["execution_mode"] = args.execution_mode
             if getattr(args, "archive", None):
                 config["archiving"] = args.archive
             if getattr(args, "output", None):
@@ -191,6 +205,10 @@ def main(argv=None):
                 config.setdefault("sampling", {})["size"] = len(args.subject)
             if args.action == "plan":
                 result = make_plan(config)
+                if result["execution_mode"] == "signal_bank_replay" and result["requires_live"]:
+                    from .signal_bank import signal_plan
+                    result = signal_plan(config)
+                    result["token_budget"] = result["capture_budget"]
             else:
                 from .experiment_runner import run_experiment
                 from .deployment import load_local_environment

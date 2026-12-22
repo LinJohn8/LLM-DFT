@@ -14,7 +14,7 @@ def wait_for_rate_limit(key, requests_per_minute):
     interval = 60.0 / float(requests_per_minute)
     with _LOCK:
         now = time.monotonic()
-        delay = max(0.0, interval - (now - _LAST_REQUEST.get(key, 0.0)))
-        if delay:
-            time.sleep(delay)
-        _LAST_REQUEST[key] = time.monotonic()
+        slot = max(now, _LAST_REQUEST.get(key, now - interval) + interval)
+        _LAST_REQUEST[key] = slot
+    if slot > now:
+        time.sleep(slot - now)

@@ -18,8 +18,7 @@
       "max_retries": 1,
       "format_retries": 1,
       "max_tokens": 512,
-      "requests_per_minute": 30,
-      "max_concurrency": 1,
+      "max_concurrency": 20,
       "reasoning_settings": {},
       "token_budget": {},
       "capabilities": {
@@ -52,8 +51,7 @@
       "max_retries": 1,
       "format_retries": 1,
       "max_tokens": 512,
-      "requests_per_minute": 30,
-      "max_concurrency": 1,
+      "max_concurrency": 20,
       "reasoning_settings": {},
       "token_budget": {},
       "capabilities": {
@@ -87,8 +85,7 @@
       "max_retries": 1,
       "format_retries": 1,
       "max_tokens": 512,
-      "requests_per_minute": 30,
-      "max_concurrency": 1,
+      "max_concurrency": 20,
       "reasoning_settings": {},
       "token_budget": {},
       "capabilities": {
@@ -121,8 +118,7 @@
       "max_retries": 1,
       "format_retries": 1,
       "max_tokens": 512,
-      "requests_per_minute": 30,
-      "max_concurrency": 1,
+      "max_concurrency": 20,
       "reasoning_settings": {},
       "token_budget": {},
       "capabilities": {
@@ -155,8 +151,7 @@
       "max_retries": 1,
       "format_retries": 1,
       "max_tokens": 512,
-      "requests_per_minute": 30,
-      "max_concurrency": 1,
+      "max_concurrency": 20,
       "reasoning_settings": {},
       "token_budget": {},
       "capabilities": {

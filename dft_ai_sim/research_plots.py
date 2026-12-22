@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 import numpy as np
 import pandas as pd
 import json
@@ -34,7 +34,8 @@ def plot_lines(data, *, x, y, group, output, xlabel=None, ylabel=None):
     if output.suffix.lower() not in {".pdf", ".svg", ".png"}:
         raise ValueError("Plot format must be PDF, SVG, or PNG")
     output.parent.mkdir(parents=True, exist_ok=True)
-    fig, ax = plt.subplots()
+    fig = Figure()
+    ax = fig.subplots()
     for label, subset in frame.groupby(group, sort=True):
         subset = subset.sort_values(x)
         ax.plot(subset[x], subset[y], label=str(label), color=COLORS.get(str(label)))
@@ -43,7 +44,6 @@ def plot_lines(data, *, x, y, group, output, xlabel=None, ylabel=None):
     ax.legend()
     fig.tight_layout()
     fig.savefig(output, dpi=300)
-    plt.close(fig)
     frame.to_csv(output.with_suffix(".csv"), index=False)
     return output
 
@@ -91,11 +91,11 @@ def plot_experiment(output, formats=("png", "pdf", "svg")):
             if extension not in {"png", "pdf", "svg"}:
                 raise ValueError(f"Unsupported plot format: {extension}")
             path = plot_dir / f"{name}.{extension}"
-            fig, ax = plt.subplots()
+            fig = Figure()
+            ax = fig.subplots()
             builder(ax, frame)
             fig.tight_layout()
             fig.savefig(path, dpi=300)
-            plt.close(fig)
             generated.append(str(path))
 
     def trace_frame(field):

@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import csv
+from concurrent.futures import Future
 import json
 import math
 import os
 from pathlib import Path
+from queue import Empty, Queue
+import threading
 import time
 from contextlib import contextmanager
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from uuid import uuid4
-
-from .rate_limit import wait_for_rate_limit
 
 FIELDS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_input_tokens", "total_tokens",
           "cache_creation_tokens")
@@ -21,6 +22,13 @@ LIMITS = {"max_requests_per_model", "max_input_tokens_per_model", "max_output_to
 COUNTS = {"expected_rounds", "estimated_input_tokens_per_round", "estimated_output_tokens_per_round", "retry_allowance"}
 RATES = {"requests_per_minute", "input_price_per_million", "output_price_per_million",
          "cached_input_price_per_million", "reasoning_price_per_million", "cache_creation_price_per_million"}
+
+
+def synchronized(method):
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return wrapper
 
 
 def validate_budget(settings):
@@ -35,8 +43,8 @@ def validate_budget(settings):
         value = settings[key]
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or key == "requests_per_minute" and not value:
             raise ValueError(f"Invalid budget {key}")
-    if settings.get("max_concurrency", 1) != 1 or type(settings.get("strict", False)) is not bool:
-        raise ValueError("Research requests are sequential and budget.strict must be boolean")
+    if settings.get("max_concurrency", 1) > 100 or type(settings.get("strict", False)) is not bool:
+        raise ValueError("budget.max_concurrency must be at most 100 and budget.strict must be boolean")
 
 
 def estimate_budget(plan, spec, settings, protocol=None):
@@ -86,6 +94,7 @@ def normalize_usage(raw, *, anthropic=False, source="provider"):
     else:
         inputs, output, total = (count(values.get(key)) for key in ("prompt_tokens", "completion_tokens", "total_tokens"))
         cached = count((values.get("prompt_tokens_details") or {}).get("cached_tokens"))
+        created = count((values.get("prompt_tokens_details") or {}).get("cache_creation_tokens"))
         if cached is None:
             cached = count(values.get("prompt_cache_hit_tokens"))
         reasoning = count((values.get("completion_tokens_details") or {}).get("reasoning_tokens"))
@@ -107,6 +116,14 @@ class UnknownRequest(RuntimeError):
     def __init__(self, request_id, policy):
         super().__init__(f"Request outcome unknown: {request_id} ({policy})")
         self.policy = policy
+
+
+class ModelPaused(RuntimeError):
+    pass
+
+
+class RunStopped(RuntimeError):
+    pass
 
 
 def utc_timestamp():
@@ -136,7 +153,8 @@ def request_lock(path):
 
 
 class RequestLedger:
-    def __init__(self, path=None, settings=None, *, run_id=None, archive=None, sync=True):
+    def __init__(self, path=None, settings=None, *, run_id=None, archive=None, sync=True,
+                 parallel=False, isolate_unknown=False, unknown_threshold=5):
         self.path = Path(path) if path else None
         self.settings = settings or {}
         self.run_id = run_id or uuid4().hex
@@ -152,13 +170,59 @@ class RequestLedger:
         self.by_experiment = defaultdict(Counter)
         self._next_attempt = 1
         self._handle = None
+        self._lock = threading.RLock()
+        self._changed = threading.Condition(self._lock)
+        self.stop_event = threading.Event()
+        self.parallel = parallel
+        self.isolate_unknown = isolate_unknown
+        self.unknown_threshold = unknown_threshold
+        self.unknown_streak = Counter()
+        self.paused_models = set()
+        self._next_progress = {}
+        self._progress_locks = defaultdict(threading.Lock)
+        self.request_slots = threading.BoundedSemaphore(self.settings.get("max_concurrency", 100 if parallel else 1))
+        self._writes = Queue()
+        self._writer = None
         if self.path and self.path.exists():
             self._restore()
+            for event in tuple(self.attempts.values()):
+                if event["status"] == "reserved":
+                    self._update(event, -1)
+                    del self.attempts[event["attempt"]]
+
+    def worker_count(self, spec, mode):
+        return min(self.settings.get("max_concurrency", 100 if self.parallel else 1),
+                   spec.get("max_concurrency", spec.get("concurrency", 20 if mode == "signal_bank_replay" else 1)))
+
+    @synchronized
+    def finish_job(self):
+        self.completed_jobs += 1
+
+    @synchronized
+    def usage_snapshot(self):
+        return dict(self.totals)
+
+    def write_progress(self, output, state):
+        from .experiment_runner import atomic_json
+        if not self.parallel:
+            atomic_json(self.progress_root / "progress.json", state)
+            return
+        now = time.monotonic()
+        with self._lock:
+            if state["status"] in {"running", "completed"} and now < self._next_progress.get(output, 0):
+                return
+            self._next_progress[output] = now + 1
+            writer = self._progress_locks[output]
+        with writer:
+            atomic_json(output / "progress.json", state)
 
     def __enter__(self):
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._handle = self.path.open("a", encoding="utf-8", newline="\n")
+            if self.parallel:
+                self._writer = threading.Thread(target=self._write_batches, name="dft-ledger")
+                self._writer.start()
         return self
 
     def recover_archived_requests(self):
@@ -175,6 +239,10 @@ class RequestLedger:
                              "request_status": "request_outcome_unknown"})
 
     def __exit__(self, *_):
+        if self._writer is not None:
+            self._writes.put(None)
+            self._writer.join()
+            self._writer = None
         if self._handle is not None:
             self._handle.close()
             self._handle = None
@@ -196,22 +264,32 @@ class RequestLedger:
                 self._remember(event)
 
     def _update(self, event, sign):
-        if event["status"] == "reserved":
+        status = event["status"]
+        if status == "reserved" and not self.parallel:
             return
         for totals in (self.totals, self.by_model[event["model_label"]],
                        self.by_experiment[event.get("experiment_id", event.get("experiment"))]):
+            if status in {"reserved", "pending"}:
+                for field, value in event.get("reservation", {}).items():
+                    totals["reserved_" + field] += sign * value
+                totals["in_flight"] += sign
+                if status == "reserved":
+                    totals["reserved"] += sign
+                    continue
             totals["requests"] += sign
-            totals[event["status"]] += sign
+            totals[status] += sign
+            if status == "pending":
+                continue
             totals["unknown_usage"] += sign * (not event.get("usage_available", False))
             for field in FIELDS:
                 value = event.get(field)
                 if value is None:
-                    totals["unknown_" + field] += sign
+                    if self.isolate_unknown and field in event.get("reservation", {}):
+                        totals["estimated_unknown_" + field] += sign * event["reservation"][field]
+                    else:
+                        totals["unknown_" + field] += sign
                 else:
                     totals[field] += sign * value
-            if event["status"] == "pending":
-                for field, value in event.get("reservation", {}).items():
-                    totals["reserved_" + field] += sign * value
 
     def _remember(self, event):
         if "reuse_id" in event:
@@ -229,32 +307,95 @@ class RequestLedger:
             self.unknown_by_key[event["cache_key"]] = event["request_id"]
 
     def note_reuse(self, context, source, kind):
+        self.note_reuses(((context, source, kind),))
+
+    def note_reuses(self, entries):
         from .research_data import digest
-        identity = {**context, "run_id": self.run_id, "source_request_id": source.get("request_id"),
-                    "reuse_kind": kind}
-        reuse_id = digest(identity)
-        if reuse_id not in self.reuse:
-            self.record({**identity, "reuse_id": reuse_id, "request_count": 0,
-                         "historical_tokens": source.get("total_tokens"), "request_timestamp": utc_timestamp()})
+        with self._lock:
+            events = []
+            for context, source, kind in entries:
+                identity = {**context, "run_id": self.run_id, "source_request_id": source.get("request_id"),
+                            "reuse_kind": kind}
+                reuse_id = digest(identity)
+                if reuse_id not in self.reuse:
+                    event = {**identity, "reuse_id": reuse_id, "request_count": 0,
+                             "historical_tokens": source.get("total_tokens"), "request_timestamp": utc_timestamp()}
+                    self._remember(event)
+                    events.append(event)
+            pending = self._persist(events)
+        if pending:
+            pending.result()
 
     def _index_signal(self, event):
         if event.get("cache_key") and "accepted_signal" in event:
             self.cache[event["cache_key"]] = event
 
     def record(self, event):
-        if self.path:
-            if self._handle is None:
-                with self:
-                    self.record(event)
-                return
-            else:
-                handle = self._handle
-                print(json.dumps(event, allow_nan=False), file=handle)
-                handle.flush()
-                if self.sync:
-                    os.fsync(handle.fileno())
-        self._remember(event)
+        with self._lock:
+            pending = self._persist([event])
+            self._remember(event)
+            if self.isolate_unknown and event.get("response_timestamp") and "attempt" in event:
+                model = event["model_label"]
+                if event["status"] == "request_outcome_unknown":
+                    self.unknown_streak[model] += 1
+                    if self.unknown_streak[model] >= self.unknown_threshold:
+                        self.paused_models.add(model)
+                else:
+                    self.unknown_streak[model] = 0
+            self._changed.notify_all()
+        if pending:
+            pending.result()
 
+    def _persist(self, events):
+        if not self.path or not events:
+            return None
+        lines = "".join(json.dumps(event, allow_nan=False) + "\n" for event in events)
+        if self._writer is not None:
+            pending = Future()
+            self._writes.put((lines, pending))
+            return pending
+        if self._handle is None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("a", encoding="utf-8", newline="\n") as handle:
+                self._flush(handle, lines)
+        else:
+            self._flush(self._handle, lines)
+        return None
+
+    def _flush(self, handle, lines):
+        handle.write(lines)
+        handle.flush()
+        if self.sync:
+            os.fsync(handle.fileno())
+
+    def _write_batches(self):
+        failure = None
+        while (item := self._writes.get()) is not None:
+            batch = [item]
+            deadline = time.monotonic() + .005
+            while len(batch) < 100:
+                try:
+                    batch.append(self._writes.get(timeout=max(0, deadline - time.monotonic())))
+                except Empty:
+                    break
+            closing = batch[-1] is None
+            if closing:
+                batch.pop()
+            if failure is None:
+                try:
+                    self._flush(self._handle, "".join(lines for lines, _ in batch))
+                except OSError as exc:
+                    failure = exc
+                    self.stop_event.set()
+            for _, pending in batch:
+                if failure:
+                    pending.set_exception(failure)
+                else:
+                    pending.set_result(None)
+            if closing:
+                return
+
+    @synchronized
     def reserve(self, context, spec, signal_type, retry, *, input_floor=0, prepare=False):
         if prepare and self.path:
             from .recovery import check_disk
@@ -269,27 +410,37 @@ class RequestLedger:
             raise UnknownRequest(self.unknown_by_key[cache_key], self.unknown_policy)
         if strict and "max_tokens" not in spec:
             raise BudgetExhausted("Strict budget requires an output cap", "model")
-        if strict and model_totals["unknown_usage"]:
-            raise BudgetExhausted("Strict budget requires known usage for prior model requests", "model")
         split = spec.get("generation_mode") == "split_calls"
         divisor = 3 if split else 1
         estimates = {**limits, **model_limits}
         inputs = max(input_floor, math.ceil(estimates.get("estimated_input_tokens_per_round", 2200 if split else 800) / divisor))
         outputs = spec.get("max_tokens", math.ceil(estimates.get("estimated_output_tokens_per_round", 300 if split else 200) / divisor))
         reserved = {"input_tokens": inputs, "output_tokens": outputs, "total_tokens": inputs + outputs}
-        for limit, used in (("max_global_requests", self.totals["requests"]), ("max_requests_per_model", model_totals["requests"])):
-            if limit in limits and used >= limits[limit]:
-                raise BudgetExhausted(limit, "global" if limit.startswith("max_global") else "model")
-        if "max_requests_per_model" in model_limits and model_totals["requests"] >= model_limits["max_requests_per_model"]:
-            raise BudgetExhausted("max_requests_per_model", "model")
-        for limit, field, totals, scope in (("max_global_tokens", "total_tokens", self.totals, "global"),
-                ("max_input_tokens_per_model", "input_tokens", model_totals, "model"),
-                ("max_output_tokens_per_model", "output_tokens", model_totals, "model"),
-                ("max_total_tokens_per_model", "total_tokens", model_totals, "model")):
-            caps = [settings[limit] for settings in (limits, model_limits) if limit in settings]
-            if caps and (totals["unknown_" + field] or reserved[field] + totals[field] > min(caps)):
-                raise BudgetExhausted(limit, scope)
-        wait_for_rate_limit("research_global_budget", limits.get("requests_per_minute"))
+        while True:
+            self.check_dispatch(model)
+            if strict and model_totals["unknown_usage"] and not self.isolate_unknown:
+                raise BudgetExhausted("Strict budget requires known usage for prior model requests", "model")
+            wait = False
+            for limit, totals, scope in (("max_global_requests", self.totals, "global"),
+                                           ("max_requests_per_model", model_totals, "model")):
+                caps = [settings[limit] for settings in (limits, model_limits) if limit in settings]
+                if caps:
+                    if totals["requests"] >= min(caps):
+                        raise BudgetExhausted(limit, scope)
+                    wait |= totals["requests"] + totals["reserved"] >= min(caps)
+            for limit, field, totals, scope in (("max_global_tokens", "total_tokens", self.totals, "global"),
+                    ("max_input_tokens_per_model", "input_tokens", model_totals, "model"),
+                    ("max_output_tokens_per_model", "output_tokens", model_totals, "model"),
+                    ("max_total_tokens_per_model", "total_tokens", model_totals, "model")):
+                caps = [settings[limit] for settings in (limits, model_limits) if limit in settings]
+                if caps:
+                    required = reserved[field] + totals[field] + totals["estimated_unknown_" + field]
+                    if totals["unknown_" + field] or required > min(caps):
+                        raise BudgetExhausted(limit, scope)
+                    wait |= required + totals["reserved_" + field] > min(caps)
+            if not wait:
+                break
+            self._changed.wait(timeout=.1)
         attempt = self._next_attempt
         status = "reserved" if prepare else "pending"
         event = {**context, "schema_version": 2, "run_id": self.run_id, "request_id": f"{self.run_id}-{attempt}",
@@ -303,13 +454,37 @@ class RequestLedger:
                  "generation_mode": spec.get("generation_mode", "unified_call"), "request_status": status,
                  "signal_type": signal_type, "retry_count": int(retry > 0), "request_count": 1,
                  "status": status, "reservation": reserved, **normalize_usage(None)}
-        self.record(event)
+        if self.parallel and prepare:
+            self._remember(event)
+        else:
+            self.record(event)
         return event, time.monotonic()
+
+    def check_dispatch(self, model):
+        if self.stop_event.is_set():
+            raise RunStopped("Run stopped")
+        if model in self.paused_models:
+            raise ModelPaused(f"Unknown-request circuit open for {model}")
 
     def dispatch(self, reservation):
         event, _ = reservation
-        event = {**event, "status": "pending", "request_status": "pending", "dispatch_timestamp": utc_timestamp()}
-        self.record(event)
+        with self._lock:
+            try:
+                self.check_dispatch(event["model_label"])
+            except (RunStopped, ModelPaused):
+                if self.parallel:
+                    self._update(event, -1)
+                    self.attempts.pop(event["attempt"])
+                    self._changed.notify_all()
+                raise
+            event = {**event, "status": "pending", "request_status": "pending", "dispatch_timestamp": utc_timestamp()}
+            pending = self._persist([event]) if self.parallel else None
+            if self.parallel:
+                self._remember(event)
+            else:
+                self.record(event)
+        if pending:
+            pending.result()
         return event, time.monotonic()
 
     def complete(self, reservation, usage, error=None, accepted_signal=None, details=None, unknown=False):
@@ -345,8 +520,10 @@ class RequestLedger:
         seed = checkpoint.pop("random_seed", None)
         def keep(row):
             return (model is None or row.get("model_label") == model) and (seed is None or row.get("random_seed") == seed)
-        rows = [row for row in self.attempts.values() if keep(row) and row["status"] != "reserved"]
-        total = write_usage_reports(output, rows, [row for row in self.reuse.values() if keep(row)])
+        with self._lock:
+            rows = [row for row in self.attempts.values() if keep(row) and row["status"] != "reserved"]
+            reuse = [row for row in self.reuse.values() if keep(row)]
+        total = write_usage_reports(output, rows, reuse)
         atomic_json(output / "budget_plan.json", plan)
         atomic_json(output / "budget_actual.json", {**total, **checkpoint,
                     "unknown_usage_affects_remaining_budget": any(not row["usage_available"] for row in rows),

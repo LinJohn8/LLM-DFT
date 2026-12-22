@@ -4,18 +4,32 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import threading
 
 from .research_data import canonical, digest
 from .research_providers import SIGNAL_KEYS, validate_payload
 
 PROTOCOLS = {"constant_reference", "fixed_temporal_sequence", "recorded_live_trace"}
+REPLAY_METADATA = {"provider_type", "provider", "model_id", "model", "model_version", "model_label",
+                   "capture_protocol", "source_condition", "context_mode", "prompt_version",
+                   "original_decision_round", "task_hash", "generation_mode", "generation_settings_hash",
+                   "generation_status", "status", "constant_horizon"}
 
 
 def record_key(record):
     return tuple(str(record[key]) for key in ("subject_id", "scenario_id", "round_t", "signal_source_id", "signal_trace_id"))
 
 
-def read_bank(path):
+def replay_record(records, key):
+    row = records.get(key)
+    if row is None:
+        first = records.get((*key[:2], "1", *key[3:]))
+        if first and first.get("capture_protocol") == "constant_reference" and int(key[2]) <= first.get("constant_horizon", 0):
+            return first
+    return row
+
+
+def read_bank(path, *, replay_only=False):
     records = {}
     with Path(path).open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -35,6 +49,11 @@ def read_bank(path):
                     raise ValueError("Signal round must be positive")
                 if record["schema_version"] != 1 or record.get("capture_protocol") not in PROTOCOLS:
                     raise ValueError("Unsupported signal bank schema or protocol")
+                if "constant_horizon" in record and (
+                    record["capture_protocol"] != "constant_reference" or record["round_t"] != 1
+                    or type(record["constant_horizon"]) is not int or record["constant_horizon"] < 1
+                ):
+                    raise ValueError("Invalid constant reference horizon")
                 if any(field not in record for field in ("provider_type", "model_id", "model_label",
                         "source_condition", "context_mode", "prompt_hash", "generation_mode",
                         "generation_settings", "original_signal", "validated_signal", "signal_hash",
@@ -44,7 +63,12 @@ def read_bank(path):
                     raise ValueError(f"Validated signal differs on line {line_number}")
                 if "original_signal_hash" in record and digest(record["original_signal"]) != record["original_signal_hash"]:
                     raise ValueError(f"Original signal hash mismatch on line {line_number}")
-            records[key] = record
+            if replay_only:
+                records[key] = {**values, **{name: record[name] for name in REPLAY_METADATA if name in record},
+                                "request_usage": [{name: request.get(name) for name in ("request_id", "total_tokens")}
+                                                  for request in record.get("request_usage", [])]}
+            else:
+                records[key] = record
     return records
 
 
@@ -81,13 +105,16 @@ def inspect_bank(path):
             raise ValueError("Mixed dimensions, providers or prompt versions in a trace")
         if row.get("generation_status", row.get("status", "success")) == "success":
             group["rounds"].append(int(time))
-        group["last_recorded"] = max(int(time), group.get("last_recorded", 0))
+        group["last_recorded"] = max(row.get("constant_horizon", int(time)), group.get("last_recorded", 0))
+        if row.get("constant_horizon"):
+            group["constant_horizon"] = row["constant_horizon"]
     coverage = []
     for (source, trace, subject, scenario), group in sorted(sequences.items()):
         rounds = group["rounds"]
-        missing = sorted(set(range(1, group["last_recorded"] + 1)) - set(rounds))
+        missing = [] if group.get("constant_horizon") else sorted(set(range(1, group["last_recorded"] + 1)) - set(rounds))
         coverage.append({"signal_source_id": source, "signal_trace_id": trace, "subject_id": subject,
-                         "scenario_id": scenario, "first_round": min(rounds, default=None), "last_round": max(rounds, default=0),
+                         "scenario_id": scenario, "first_round": min(rounds, default=None),
+                         "last_round": group.get("constant_horizon", max(rounds, default=0)),
                          "missing_rounds": missing, "model_id": group["identity"][0]})
     return {"bank_hash": file_hash(path), "records": len(records), "sequences": len(sequences), "coverage": coverage}
 
@@ -97,7 +124,7 @@ def require_coverage(records, spec, subjects, scenario_id, scenario, rounds):
     for subject in subjects:
         for round_t in range(1, rounds + 1):
             key = (str(subject), scenario_id, str(round_t), str(spec["signal_source_id"]), str(spec["signal_trace_id"]))
-            row = records.get(key)
+            row = replay_record(records, key)
             if row is None or row.get("generation_status", row.get("status", "success")) != "success":
                 missing.append(key)
             else:
@@ -191,7 +218,8 @@ def signal_plan(config):
         if plan["archiving"]["mode"] == "minimal":
             raise ValueError("Recorded capture requires full or signals_only archiving")
         _, _, coverage = _capture_coverage(config, plan)
-        return {**plan, "coverage": coverage, "capture_protocol": protocol, "state_policy": "source_trajectory"}
+        return {**plan, "execution_mode": "live", "phase": "capture",
+                "coverage": coverage, "capture_protocol": protocol, "state_policy": "source_trajectory"}
     _, _, coverage = _capture_coverage(config, plan)
     traces = len(coverage["subject_ids"]) * len(plan["scenarios"])
     size = {"estimated_trajectories": traces, "max_rounds_per_trajectory": rounds}
@@ -203,9 +231,15 @@ def signal_plan(config):
     budgets = {name: estimate_budget(size, model, {**config.get("budget", {}), **model.get("token_budget", {}),
                                                   "expected_rounds": rounds}, protocol)
                for name, model in models.items()}
-    records = traces * rounds * len(models)
+    compact = protocol == "constant_reference" and "execution_mode" in config
+    records = traces * (1 if compact else rounds) * len(models)
     capture_archiving = archive_plan(config, records, sum(item["maximum_planned_requests"] for item in budgets.values()))
-    return {**plan, "coverage": coverage, "capture_protocol": protocol, "state_policy": "fixed_initial_state_or_neutral_task_only",
+    concurrency = config.get("budget", {}).get("max_concurrency", 100 if "execution_mode" in config else 1)
+    return {**plan, "execution_mode": "signal_bank_replay", "phase": "capture",
+            "coverage": coverage, "capture_protocol": protocol, "state_policy": "fixed_initial_state_or_neutral_task_only",
+            "capture_concurrency": {"global_limit": concurrency, "per_model": {
+                name: min(concurrency, model.get("max_concurrency", model.get("concurrency", 20)))
+                for name, model in models.items()}},
             "capture_archiving": capture_archiving,
             "expected_records": records, "capture_budget": {
                 **merge_budgets(list(budgets.values())), "by_model": budgets}}
@@ -223,7 +257,8 @@ def capture(config, *, execute=False, allow_live=False, resume=False):
     protocol = plan["capture_protocol"]
     if plan["requires_live"]:
         from .research_providers import preflight_models
-        preflight_models(config)
+        if config["provider"]["provider_type"] != "multi":
+            preflight_models(config)
         if not {"max_global_requests", "max_global_tokens"} <= config.get("budget", {}).keys():
             raise ValueError("Live capture requires global request and token limits")
     with request_lock(destination.with_suffix(destination.suffix + ".lock")):
@@ -232,6 +267,7 @@ def capture(config, *, execute=False, allow_live=False, resume=False):
 
 def _capture(config, plan, destination, protocol, execute, allow_live, resume):
     from .experiment_runner import run_experiment
+    from .experiment_config import PROJECT_ROOT
     from .token_budget import RequestLedger
     if protocol == "recorded_live_trace":
         if destination.exists():
@@ -240,6 +276,8 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
             raise FileExistsError("Signal Bank already exists. Use --resume")
         tracing = {**config, "logging": {**config.get("logging", {}), "save_trajectory": True,
                                         "counterfactual_extension": True}}
+        if "execution_mode" in config:
+            tracing["execution_mode"] = "live"
         result = run_experiment(tracing, execute=execute, allow_live=allow_live, resume=resume)
         if result.get("failed") or result.get("stop_reason"):
             return result
@@ -249,32 +287,67 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
     if journal.exists() and not resume:
         raise FileExistsError("Signal capture ledger already exists. Use --resume")
     coverage = _capture_coverage(config, plan)
-    with RequestLedger(journal, config.get("budget"),
+    from .experiment_runner import atomic_json, scientific_config, _stops_run
+    from .recovery import recovery_settings
+    from .research_workers import run_jobs
+    recovery = recovery_settings({**config, "execution_mode": plan["execution_mode"]} if "execution_mode" in config else config)
+    parallel = "execution_mode" in config or config.get("budget", {}).get("max_concurrency", 1) > 1
+    identity_path = destination.with_suffix(destination.suffix + ".run.json")
+    identity = digest({"configuration": scientific_config(config), "coverage": plan["coverage"]})
+    old = json.loads(identity_path.read_text(encoding="utf-8")) if identity_path.exists() else {}
+    if old.get("identity", identity) != identity:
+        raise ValueError("Capture input or generation protocol changed. Choose a new destination.")
+    with RequestLedger(journal, config.get("budget"), run_id=old.get("run_id"), parallel=parallel,
+                       isolate_unknown=recovery["unknown_request_policy"] == "skip_affected_trajectory",
+                       unknown_threshold=recovery["max_consecutive_unknown_per_model"],
                        archive=RequestArchive(destination.parent, plan["archiving"]["mode"])) as ledger:
         ledger.recover_archived_requests()
-        from .recovery import recovery_settings
         ledger.mark_interrupted_requests()
-        ledger.unknown_policy = recovery_settings(config)["unknown_request_policy"]
-        from .experiment_runner import atomic_json
-        identity_path = destination.with_suffix(destination.suffix + ".run.json")
-        if not identity_path.exists():
-            atomic_json(identity_path, {"run_id": ledger.run_id})
-        elif not ledger.attempts:
-            ledger.run_id = json.loads(identity_path.read_text(encoding="utf-8"))["run_id"]
+        ledger.unknown_policy = recovery["unknown_request_policy"]
+        atomic_json(identity_path, {"run_id": ledger.run_id, "identity": identity})
         if config["provider"]["provider_type"] != "multi":
             return _capture_fixed(config, plan, destination, protocol, config["experiment"].get("model_label"),
                                   ledger, resume, allow_live, coverage)
+        specs = [(name, {k: v for k, v in spec.items() if k != "enabled"})
+                 for name, spec in config["provider"]["models"].items() if spec.get("enabled", True)]
+
+        def model_capture(item):
+            from .research_providers import preflight_models
+            name, spec = item
+            child = {**config, "provider": spec}
+            try:
+                preflight_models(child)
+            except ValueError as exc:
+                return {"stop_reason": "provider_failure", "reason": str(exc), "failed": 1}
+            path = destination.with_name(f"{destination.stem}-{digest(name)[:12]}{destination.suffix}")
+            return _capture_fixed(child, plan, path, protocol, name, ledger, resume, allow_live, coverage)
+
         models = {}
-        for name, spec in config["provider"]["models"].items():
-            if spec.get("enabled", True):
-                path = destination.with_name(f"{destination.stem}-{digest(name)[:12]}{destination.suffix}")
-                models[name] = _capture_fixed({**config, "provider": {k: v for k, v in spec.items() if k != "enabled"}},
-                    plan, path, protocol, name, ledger, resume, allow_live, coverage)
-                if models[name].get("budget_scope") == "global" or models[name].get("stop_reason") in {"request_outcome_unknown", "interrupted"}:
-                    break
-        ledger.write_reports(destination.with_suffix(destination.suffix + ".budget"), plan["capture_budget"])
-        return {"models": models, "stop_reason": next((item["stop_reason"] for item in models.values()
-                if item.get("stop_reason")), None)}
+        for (name, _), result in run_jobs(specs, model_capture, len(specs) if parallel else 1, ledger.stop_event):
+            models[name] = result
+            if _stops_run(result.get("stop_reason"), result.get("budget_scope")):
+                ledger.stop_event.set()
+        summary = destination.with_suffix(destination.suffix + ".budget")
+        ledger.write_reports(summary, plan["capture_budget"], execution_mode="signal_bank_replay", phase="capture")
+        reason = next((item["stop_reason"] for item in models.values() if item.get("stop_reason")), None)
+        result = {"models": models, "execution_mode": "signal_bank_replay", "phase": "capture",
+                  "stop_reason": reason, "failed": sum(item.get("failed", 0) for item in models.values())}
+        if reason is None and len(models) == len(specs):
+            target = destination.with_suffix(destination.suffix + ".replay.json")
+            replay = {}
+            for name, spec in specs:
+                item = models[name]
+                bank_path = Path(item["bank"]).resolve()
+                if bank_path.is_relative_to(PROJECT_ROOT):
+                    bank_path = bank_path.relative_to(PROJECT_ROOT)
+                replay[name] = {"provider_type": "replay", "path": str(bank_path),
+                                "signal_source_id": item["signal_source_id"], "signal_trace_id": item["signal_trace_id"],
+                                "expected_bank_sha256": item["bank_hash"]}
+                if spec.get("model_id"):
+                    replay[name]["expected_model_id"] = spec["model_id"]
+            atomic_json(target, {"models": replay})
+            result["replay_models_file"] = str(target)
+        return result
 
 
 def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, allow_live, coverage):
@@ -293,7 +366,8 @@ def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, a
     spec = config["provider"]
     if spec["provider_type"] == "replay":
         raise ValueError("Replay already provides reusable signals")
-    source = digest({"provider": spec, "label": label, "protocol": protocol})
+    source_spec = scientific_config(config)["provider"] if "execution_mode" in config else spec
+    source = digest({"provider": source_spec, "label": label, "protocol": protocol})
     trace = digest({"source": source, "coverage": manifest,
                     "config": {key: value for key, value in scientific_config(config).items() if key != "signals"},
                     "prompt_version": "research_v2"})
@@ -313,54 +387,116 @@ def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, a
                 "coverage_manifest": manifest,
                 "capture_protocol": protocol, "state_policy": plan["state_policy"]}
     atomic_json(destination.with_suffix(destination.suffix + ".meta.json"), metadata)
-    planned_records = len(subjects) * len(scenarios) * plan["max_rounds_per_trajectory"]
+    from .research_workers import run_jobs
+    from .token_budget import ModelPaused, RunStopped
+    horizon = plan["max_rounds_per_trajectory"]
+    compact = protocol == "constant_reference" and "execution_mode" in config
+    rounds = 1 if compact else horizon
+    planned_records = len(subjects) * len(scenarios) * rounds
     budget_dir = destination.with_suffix(destination.suffix + ".budget")
-    try:
-        with destination.open("a", encoding="utf-8") as handle:
-            for scenario_id, scenario in scenarios.items():
-                provider = _provider(config, scenario_id, scenario, replace(sim, signal_noise_enabled=False,
-                                     ai_signal_scale=1.), allow_live, ledger)
-                for _, row in subjects.iterrows():
-                    state = initial_provider_state(row, scenario, sim)
-                    subject = state["subject_id"]
-                    set_request_context(provider, {"subject_id": subject, "scenario_id": scenario_id,
-                        "model_label": label, "experiment": config["experiment"]["id"], "condition": protocol,
-                        "signal_trace_id": trace, "task_hash": manifest["task_hashes"][scenario_id]})
-                    fixed = cached.get((subject, scenario_id, "1", source, trace))
-                    for round_t in range(1, plan["max_rounds_per_trajectory"] + 1):
-                        if (subject, scenario_id, str(round_t), source, trace) in cached:
-                            continue
-                        if protocol == "constant_reference" and fixed is not None:
-                            entry = {**fixed, "round_t": round_t, "request_usage": [], "reused_from_round": 1}
-                            ledger.note_reuse({"model_label": label or spec.get("model_label") or spec.get("model_id"),
-                                "model_family": spec.get("model_family"), "model_id": spec.get("model_id"),
-                                "experiment_id": config["experiment"]["id"], "scenario_id": scenario_id,
-                                "subject_id": subject, "round_t": round_t, "signal_trace_id": trace,
-                                "condition": protocol}, {}, "constant_reference")
-                        else:
-                            signal = provider.generate_ai_signals(state, round_t)
-                            entry = bank_record(signal, subject_id=subject, scenario_id=scenario_id, round_t=round_t,
-                                source_id=source, trace_id=trace, protocol=protocol, model_label=label,
-                                captured_task_hash=task_hash(scenario))
-                            if protocol == "constant_reference":
-                                fixed = entry
-                        _write_record(handle, entry)
-    except (BudgetExhausted, SignalProviderError, UnknownRequest, KeyboardInterrupt) as exc:
-        reason = ("budget_exhausted" if isinstance(exc, BudgetExhausted) else "request_outcome_unknown"
-                  if isinstance(exc, UnknownRequest) else "interrupted" if isinstance(exc, KeyboardInterrupt) else "provider_failure")
-        count = len(read_bank(destination))
-        atomic_json(destination.with_suffix(destination.suffix + ".checkpoint.json"),
-                    {**metadata, "stop_reason": reason, "reason": str(exc),
-                     "completed_records": count, "pending_records": planned_records - count, "attempts": len(ledger.attempts)})
-        ledger.write_reports(budget_dir, plan["capture_budget"], completed_records=count, model_label=label,
-                             pending_records=planned_records - count, stop_reason=reason)
-        return {**metadata, "stop_reason": reason, "budget_scope": getattr(exc, "scope", None),
-                "reason": str(exc), "failed": int(reason == "provider_failure")}
-    result = {**metadata, **inspect_bank(destination)}
+    model = label or spec.get("model_label") or spec.get("model_id")
+    workers = ledger.worker_count(spec, "signal_bank_replay") if ledger.parallel else 1
+    local = threading.local()
+    stop = None
+    scope = None
+    count = len(cached)
+    failures = 0
+
+    def stopping():
+        return stop is not None or ledger.stop_event.is_set() or model in ledger.paused_models
+
+    def capture_trace(item):
+        scenario_id, scenario, row = item
+        existing = getattr(local, "provider", None)
+        if existing is None or existing[0] != scenario_id:
+            local.provider = (scenario_id, _provider(config, scenario_id, scenario,
+                replace(sim, signal_noise_enabled=False, ai_signal_scale=1.), allow_live, ledger))
+        provider = local.provider[1]
+        state = initial_provider_state(row, scenario, sim)
+        subject = str(state["subject_id"])
+        context = {"subject_id": subject, "scenario_id": scenario_id, "model_label": label,
+                   "experiment": config["experiment"]["id"], "condition": protocol,
+                   "execution_mode": "signal_bank_replay", "signal_trace_id": trace,
+                   "task_hash": manifest["task_hashes"][scenario_id]}
+        # Preserve cache keys of historical capture configurations.
+        if "execution_mode" not in config:
+            context.pop("execution_mode")
+        set_request_context(provider, context)
+        fixed = cached.get((subject, scenario_id, "1", source, trace))
+        entries, reuses, error = [], [], None
+        for round_t in range(1, rounds + 1):
+            if stopping():
+                break
+            if (subject, scenario_id, str(round_t), source, trace) in cached:
+                continue
+            try:
+                if protocol == "constant_reference" and fixed is not None:
+                    entry = {**fixed, "round_t": round_t, "request_usage": [], "reused_from_round": 1}
+                    reuses.append(({**context, "model_label": model, "model_family": spec.get("model_family"),
+                                   "model_id": spec.get("model_id"), "round_t": round_t}, {}, "constant_reference"))
+                else:
+                    signal = provider.generate_ai_signals(state, round_t)
+                    entry = bank_record(signal, subject_id=subject, scenario_id=scenario_id, round_t=round_t,
+                        source_id=source, trace_id=trace, protocol=protocol, model_label=label,
+                        captured_task_hash=manifest["task_hashes"][scenario_id])
+                    if protocol == "constant_reference":
+                        fixed = entry
+                    if compact:
+                        entry["constant_horizon"] = horizon
+                entries.append(entry)
+            except (BudgetExhausted, SignalProviderError, UnknownRequest, ModelPaused, RunStopped, KeyboardInterrupt) as exc:
+                error = exc
+                break
+        ledger.note_reuses(reuses)
+        return entries, error
+
+    jobs = ((scenario_id, scenario, row) for scenario_id, scenario in scenarios.items()
+            for _, row in subjects.iterrows())
+    with (destination.open("a", encoding="utf-8", newline="\n") as handle,
+          destination.with_suffix(destination.suffix + ".failures.jsonl").open("a", encoding="utf-8") as rejected):
+        for (scenario_id, _, row), (entries, error) in run_jobs(
+                jobs, capture_trace, workers, ledger.stop_event, should_stop=stopping):
+            if entries:
+                handle.writelines(canonical(entry) + "\n" for entry in entries)
+                handle.flush()
+                os.fsync(handle.fileno())
+                count += len(entries)
+            if error is None:
+                continue
+            if isinstance(error, BudgetExhausted):
+                stop, scope = "budget_exhausted", error.scope
+                if scope == "global":
+                    ledger.stop_event.set()
+            elif isinstance(error, UnknownRequest):
+                failures += 1
+                if error.policy != "skip_affected_trajectory":
+                    stop = "request_outcome_unknown"
+            elif isinstance(error, SignalProviderError):
+                failures += 1
+            elif isinstance(error, ModelPaused):
+                stop, scope = "model_paused", "model"
+            else:
+                stop = stop or ("interrupted" if isinstance(error, KeyboardInterrupt) else "user_cancelled")
+                ledger.stop_event.set()
+            _write_record(rejected, {"subject_id": str(row["subject_id"]), "scenario_id": scenario_id,
+                                      "model_label": model, "error_type": type(error).__name__,
+                                      "status_code": getattr(error, "status_code", None), "reason": str(error)})
+    if model in ledger.paused_models and stop is None:
+        stop, scope = "model_paused", "model"
+    if count < planned_records and stop is None:
+        stop = "user_cancelled" if ledger.stop_event.is_set() else "incomplete_bank"
+    result = {**metadata, "execution_mode": "signal_bank_replay", "phase": "capture",
+              "stop_reason": stop, "budget_scope": scope, "failed": failures}
+    if count:
+        if stop is None:
+            result.update(inspect_bank(destination))
+        else:
+            result["records"] = count
     atomic_json(destination.with_suffix(destination.suffix + ".meta.json"), result)
     atomic_json(destination.with_suffix(destination.suffix + ".checkpoint.json"),
-                {**metadata, "completed_records": result["records"], "pending_records": 0, "stop_reason": None})
-    ledger.write_reports(budget_dir, plan["capture_budget"], model_label=label, completed_records=result["records"], pending_records=0)
+                {**result, "completed_records": count, "pending_records": planned_records - count})
+    ledger.write_reports(budget_dir, plan["capture_budget"], model_label=label, completed_records=count,
+                         pending_records=planned_records - count, stop_reason=stop)
     return result
 
 

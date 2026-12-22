@@ -24,10 +24,15 @@ def check_disk(path, planned_bytes=0):
 
 
 def recovery_settings(config):
-    settings = {"checkpoint_interval_rounds": 1, "unknown_request_policy": "stop_and_review",
-                "retry_failed": True, **config.get("recovery", {})}
-    if set(settings) != {"checkpoint_interval_rounds", "unknown_request_policy", "retry_failed"} or (
+    explicit = "execution_mode" in config
+    settings = {"checkpoint_interval_rounds": 1,
+                "unknown_request_policy": "skip_affected_trajectory" if explicit else "stop_and_review",
+                "retry_failed": True, "max_consecutive_unknown_per_model": 5, **config.get("recovery", {})}
+    if set(settings) != {"checkpoint_interval_rounds", "unknown_request_policy", "retry_failed",
+                         "max_consecutive_unknown_per_model"} or (
             type(settings["checkpoint_interval_rounds"]) is not int or settings["checkpoint_interval_rounds"] < 1
+            or type(settings["max_consecutive_unknown_per_model"]) is not int
+            or settings["max_consecutive_unknown_per_model"] < 1
             or settings["unknown_request_policy"] not in POLICIES or type(settings["retry_failed"]) is not bool):
         raise ValueError("Invalid recovery settings")
     return settings
@@ -118,6 +123,9 @@ def recover_status(output):
         return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     run = read(root / "run_configuration.json")
     progress = read(root / "progress.json")
+    if not progress:
+        children = [read(path) for path in root.glob("**/progress.json")]
+        progress = max(children, key=lambda entry: entry.get("timestamp", ""), default={})
     jobs = {}
     for path in root.glob("**/trajectories/*.json"):
         jobs[(path.parent.parent, path.stem)] = read(path)["status"]
