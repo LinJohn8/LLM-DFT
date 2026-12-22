@@ -38,6 +38,13 @@ class Fixed:
         return dict(A_t_ai=[.65, .08, .08, .1, .09], M_t_ai=np.arange(15).reshape(3, 5) / 15, Q_t_ai=.64)
 
 
+class ChangingSignal:
+    def generate_ai_signals(self, state, round_t):
+        attention = np.roll([.65, .08, .08, .1, .09], round_t - 1)
+        evaluation = (np.arange(15).reshape(3, 5) / 15 + .02 * (round_t - 1)).clip(0, 1)
+        return dict(A_t_ai=attention, M_t_ai=evaluation, Q_t_ai=.64)
+
+
 class CoreTest(unittest.TestCase):
     def test_legacy_golden(self):
         for (feedback, uncertainty), hashes in GOLDEN.items():
@@ -51,6 +58,41 @@ class CoreTest(unittest.TestCase):
                         ("W_t_h", "M_t_h", "U_t_h", "S_t_h", "V_t_h", "P_t_h", "epsilon_t")])
                     actual = hashlib.sha256(np.round(values, 12).astype("<f8").tobytes()).hexdigest()[:16]
                     self.assertEqual(actual, expected)
+
+    def test_dynamic_attention_fixed_evaluation_condition(self):
+        config = replace(SimulationConfig(), max_rounds=3, decision_threshold=10,
+                         fixed_ai_evaluation=True, experiment_mode="full_ai")
+        _, track, signals = run_single_subject_simulation(
+            pd.Series({"subject_id": 7, "SUFFICIENT_INCOME": .2}),
+            SCENARIO_LIBRARY["wellbeing_default"], config, ".", ChangingSignal(),
+        )
+        self.assertEqual(len(track), 3)
+        for step, signal in zip(track, signals, strict=True):
+            np.testing.assert_array_equal(step["M_t_ai"], track[0]["M_t_ai"])
+            np.testing.assert_array_equal(signal["M_t_ai"], signals[0]["M_t_ai"])
+        self.assertFalse(np.allclose(signals[0]["M_t_ai_model"], signals[1]["M_t_ai_model"]))
+        self.assertFalse(np.allclose(track[0]["W_t_h"], track[1]["W_t_h"]))
+        self.assertEqual(track[0]["M_t_ai_model"].shape, track[0]["M_t_ai"].shape)
+
+    def test_fixed_evaluation_reference_survives_round_resume(self):
+        config = replace(SimulationConfig(), max_rounds=3, decision_threshold=10,
+                         fixed_ai_evaluation=True, experiment_mode="full_ai")
+        checkpoints = []
+        _, uninterrupted, uninterrupted_signals = run_single_subject_simulation(
+            pd.Series({"subject_id": 7, "SUFFICIENT_INCOME": .2}),
+            SCENARIO_LIBRARY["wellbeing_default"], config, ".", ChangingSignal(),
+            checkpoint_callback=lambda step, signal, state: checkpoints.append(state),
+        )
+        _, resumed, resumed_signals = run_single_subject_simulation(
+            pd.Series({"subject_id": 7, "SUFFICIENT_INCOME": .2}),
+            SCENARIO_LIBRARY["wellbeing_default"], config, ".", ChangingSignal(),
+            resume_state=(uninterrupted[:2], uninterrupted_signals[:2], checkpoints[1]),
+        )
+        self.assertEqual(len(resumed), 3)
+        for expected, actual in zip(uninterrupted, resumed, strict=True):
+            np.testing.assert_array_equal(expected["M_t_ai"], actual["M_t_ai"])
+            np.testing.assert_array_equal(expected["M_t_h"], actual["M_t_h"])
+            np.testing.assert_array_equal(expected["W_t_h"], actual["W_t_h"])
 
     def test_mechanical_and_decomposition(self):
         m, ref = np.array([[.1, .3], [.8, .5]]), np.array([[.9, .5], [.2, .8]])

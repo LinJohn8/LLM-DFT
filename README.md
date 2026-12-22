@@ -155,6 +155,15 @@ records. Minimal runs cannot export a complete Replay bank.
 See [the model notes](docs/research_extensions.md) for formulas, structured
 output configuration, Live authorization, archive paths and recovery.
 
+E4 includes a fixed-reference diagnostic in addition to the existing
+evaluation-only condition. The evaluation-only condition keeps human attention
+at its baseline while AI evaluation changes each round.
+The dynamic_attention_fixed_evaluation condition lets AI attention change each
+round while the first AI evaluation matrix is held fixed. The original
+per-round evaluation remains archived separately, so mechanically implied
+movement toward one fixed reference can be compared with movement toward a
+changing reference.
+
 This project provides a complete runnable workflow for:
 - Reading and preprocessing wellbeing CSV data
 - Mapping records to five attributes: `health`, `social`, `achievement`, `emotion`, and `resource`

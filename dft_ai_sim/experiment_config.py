@@ -26,6 +26,8 @@ CONDITIONS = {
     "strict_dual_path_feedback_off": (True, True, False, "dynamic", False, None),
     "strict_dual_path_feedback_fixed": (True, True, False, "dynamic", True, None),
     "strict_dual_path_noise_off": (True, True, False, "dynamic", True, 0.0),
+    # AI attention changes each round while the first AI evaluation reference is reused.
+    "dynamic_attention_fixed_evaluation": (True, True, False, "dynamic", True, None),
 }
 
 CALIBRATED_CONDITIONS = {"calibrated_attention_only", "calibrated_evaluation_only"}

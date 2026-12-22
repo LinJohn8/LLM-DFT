@@ -13,6 +13,7 @@ from .research_data import digest
 COLORS = {"human_only": "#777777", "attention_only": "#4E79A7", "evaluation_only": "#F28E2B",
           "strict_dual_path": "#59A14F", "full_ai": "#B07AA1", "additional": "#76B7B2",
           "failure": "#E15759", "original_full_ai": "#B07AA1",
+          "dynamic_attention_fixed_evaluation": "#E15759",
           "decoupled_dual_path": "#76B7B2", "uniform_dual_path": "#E15759"}
 
 

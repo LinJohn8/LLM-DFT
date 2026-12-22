@@ -73,6 +73,11 @@ model_01 至 model_05 依次对应 Claude、GPT、DeepSeek、Grok 和 Qwen。
 但无法导出完整回放库。已知 Token、未知用量、历史 Replay 和缓存复用分别统计。
 真实厂商兼容性等待小规模 Pilot。归档和验收报告保存在本地忽略目录。
 
+E4 已包含这一机制对照。evaluation_only 是固定人类注意力、动态 AI 评价。
+新增的 dynamic_attention_fixed_evaluation 让 AI 注意力逐轮变化，同时固定第一轮
+AI 评价矩阵。原始逐轮 AI 评价仍单独留档，便于区分人类向同一个固定参照靠近与向
+变化参照靠近的机械性部分。
+
 [English README](README.md)
 
 本项目实现完整可运行流程：

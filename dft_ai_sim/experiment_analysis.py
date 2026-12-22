@@ -97,6 +97,12 @@ def load_results(output):
                 row["evaluation_normalized_distance_reduction"] = metrics.get("normalized_distance_reduction")
                 row["evaluation_ranking_agreement"] = metrics.get("ranking_agreement")
                 row["evaluation_choice_agreement"] = metrics.get("choice_agreement")
+                if len(trajectory) > 1 and "M_t_ai_model" in trajectory[0]:
+                    row["ai_reference_change_l2"] = float(np.linalg.norm(
+                        np.asarray(trajectory[-1]["M_t_ai_model"], dtype=float)
+                        - np.asarray(trajectory[0]["M_t_ai_model"], dtype=float)))
+                else:
+                    row["ai_reference_change_l2"] = 0.0
         else:
             row["stop_reason"] = artifact.get("stop_reason", artifact["status"])
         records.append(row)

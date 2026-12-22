@@ -33,6 +33,7 @@ class ExperimentRunnerTest(unittest.TestCase):
         self.assertIn("strict_dual_path_feedback_off", PACKAGES["e4"])
         self.assertIn("strict_dual_path_feedback_fixed", PACKAGES["e4"])
         self.assertIn("strict_dual_path_noise_off", PACKAGES["e4"])
+        self.assertIn("dynamic_attention_fixed_evaluation", PACKAGES["e4"])
         joint = make_plan(load_config("configs/experiments/e5a_parameter_grid.json"))
         self.assertEqual(len(joint["parameter_combinations"]), 18)
         single = make_plan(load_config("configs/experiments/e5a_single_parameter.json"))

@@ -30,6 +30,19 @@ while removing feedback competition.
 The E4 example explicitly lists dynamic, initial and uniform coupling, feedback
 off, fixed-initial feedback and noise-off conditions.
 
+The evaluation-only condition already provides the fixed-attention plus
+dynamic-AI-evaluation comparison. E4 also includes
+dynamic_attention_fixed_evaluation. In that condition, the model is queried
+each round so the attention signal can remain dynamic, while the first AI
+evaluation matrix is held fixed for the DFT update. The original per-round AI
+evaluation is retained as M_t_ai_model in the trajectory and signal records.
+The applied fixed reference is M_t_ai. This separates repeated movement toward
+one fixed reference from movement toward a changing reference without changing
+the evaluation-update equation.
+The analysis output adds ai_reference_change_l2, the distance between the first
+and last model-produced AI evaluation matrices. The applied M_t_ai field remains
+the reference used by the DFT update.
+
 Calibration searches the mean initial deterministic valence perturbation of
 the supplied cases. One case gives per-subject calibration. Multiple cases give
 a cohort mean calibration. Reachability ranges are sampled estimates, not

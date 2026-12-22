@@ -11,7 +11,7 @@ STRATA = ["model_id", "model_label", "scenario_id", "conflict_level", "parameter
           "prior_group", "sampling_batch", "replicate_id", "random_seed"]
 METRICS = ("preference_margin", "fixed_preference_margin", "valence_first_option_at_round_1",
            "fixed_first_option_valence", "margin_auc_common_window", "fixed_margin_auc",
-           "early_stage_divergence_l2", "threshold_reached", "observed_rounds")
+           "early_stage_divergence_l2", "ai_reference_change_l2", "threshold_reached", "observed_rounds")
 
 
 def contrast_definitions(conditions):
@@ -30,6 +30,7 @@ def contrast_definitions(conditions):
         ("dynamic_vs_fixed_feedback", "strict_dual_path", "strict_dual_path_feedback_fixed"),
         ("dynamic_vs_feedback_off", "strict_dual_path", "strict_dual_path_feedback_off"),
         ("noise_on_vs_off", "strict_dual_path", "strict_dual_path_noise_off"),
+        ("fixed_reference_vs_dynamic_evaluation", "dynamic_attention_fixed_evaluation", "strict_dual_path"),
         ("attention_vs_evaluation_before", "uncalibrated_attention_only", "uncalibrated_evaluation_only"),
         ("attention_vs_evaluation_after", "calibrated_attention_only", "calibrated_evaluation_only"),
         ("attention_after_vs_before", "calibrated_attention_only", "uncalibrated_attention_only"),

@@ -469,6 +469,7 @@ def run_experiment(config, *, execute=False, allow_live=False, resume=False, _le
                                                   "human_only", "attention_only", "evaluation_only"} else "full_ai",
                                               feedback_enabled=feedback_enabled,
                                               fixed_initial_feedback=condition == "strict_dual_path_feedback_fixed",
+                                              fixed_ai_evaluation=condition == "dynamic_attention_fixed_evaluation",
                                               noise_scale=base.noise_scale if condition_noise_scale is None
                                               else condition_noise_scale)
                             use_calibration = condition in CALIBRATED_CONDITIONS or (

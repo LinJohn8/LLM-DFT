@@ -254,6 +254,7 @@ class SimulationConfig:
     coupling_mode: str = "dynamic"
     feedback_enabled: bool = True
     fixed_initial_feedback: bool = False
+    fixed_ai_evaluation: bool = False
     signal_noise_enabled: bool = False
     signal_noise_distribution: str = "gaussian"
     signal_noise_scale: float = 0.0

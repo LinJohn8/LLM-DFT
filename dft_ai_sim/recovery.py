@@ -8,6 +8,8 @@ import math
 from pathlib import Path
 import shutil
 
+import numpy as np
+
 from .research_data import digest
 from .runtime_archive import write_gzip_json
 
@@ -59,11 +61,19 @@ class RoundJournal:
                         for row, number in zip(records, positions)):
                     raise ValueError("Noncontiguous round commit")
                 state = record["engine"]
+                valid_state_keys = {
+                    "done", "final_round", "final_reason", "final_preference",
+                    "cumulative_strength", "rng_state",
+                }
+                if "fixed_ai_evaluation" in state:
+                    valid_state_keys.add("fixed_ai_evaluation")
                 if (record["last_completed_round"] != positions[-1] or record["next_round"] != positions[-1] + 1
                         or type(state["done"]) is not bool or type(state["final_round"]) is not int
-                        or set(state) != {"done", "final_round", "final_reason", "final_preference", "cumulative_strength", "rng_state"}
+                        or set(state) != valid_state_keys
                         or len(state["cumulative_strength"]) != 2
                         or not all(math.isfinite(value) for value in state["cumulative_strength"])
+                        or ("fixed_ai_evaluation" in state and state["fixed_ai_evaluation"] is not None
+                            and not np.isfinite(np.asarray(state["fixed_ai_evaluation"], dtype=float)).all())
                         or self.state and self.state["done"]):
                     raise ValueError("Invalid resume state")
             except (ValueError, KeyError, TypeError, EOFError, gzip.BadGzipFile, OSError) as exc:

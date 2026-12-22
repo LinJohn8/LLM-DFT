@@ -212,6 +212,7 @@ def run_single_subject_simulation(
     cumulative_strength = np.zeros(2)
     feedback_enabled = getattr(config, "feedback_enabled", True)
     fixed_feedback = None
+    fixed_ai_evaluation = None
     if not feedback_enabled:
         fixed_feedback = np.eye(num_options)
     elif getattr(config, "fixed_initial_feedback", False):
@@ -229,6 +230,8 @@ def run_single_subject_simulation(
         if state["final_preference"] is not None:
             final_preference = np.asarray(state["final_preference"], dtype=float)
         cumulative_strength = np.asarray(state["cumulative_strength"], dtype=float)
+        if state.get("fixed_ai_evaluation") is not None:
+            fixed_ai_evaluation = np.asarray(state["fixed_ai_evaluation"], dtype=float)
         if rng is not None:
             rng.bit_generator.state = state["rng_state"]
         start_round = int(config.max_rounds) + 1 if state["done"] else last["round_t"] + 1
@@ -251,8 +254,14 @@ def run_single_subject_simulation(
 
         ai_payload = ai_provider.generate_ai_signals(subject_state, round_t)
         A_t_ai = np.asarray(ai_payload["A_t_ai"], dtype=float)
-        M_t_ai = np.asarray(ai_payload["M_t_ai"], dtype=float)
+        M_t_ai_model = np.asarray(ai_payload["M_t_ai"], dtype=float)
+        M_t_ai = M_t_ai_model.copy()
         Q_t_ai = float(ai_payload["Q_t_ai"])
+        if getattr(config, "fixed_ai_evaluation", False):
+            if fixed_ai_evaluation is None:
+                fixed_ai_evaluation = M_t_ai.copy()
+            else:
+                M_t_ai = fixed_ai_evaluation.copy()
 
         W_t1_h, M_t1_h, w_for_evaluation = update_cognitive_state(
             W_t_h, W0_h, M_t_h, A_t_ai, M_t_ai, Q_t_ai, config, mechanisms=mechanisms
@@ -317,6 +326,7 @@ def run_single_subject_simulation(
             "U_t_h": U_t1_h.copy(),
             "A_t_ai": A_t_ai.copy(),
             "M_t_ai": M_t_ai.copy(),
+            "M_t_ai_model": M_t_ai_model.copy(),
             "Q_t_ai": Q_t_ai,
             "S_t_h": S_t_h.copy(),
             "V_t_h": V_t_h.copy(),
@@ -369,6 +379,7 @@ def run_single_subject_simulation(
                 "option_names": option_names,
                 "A_t_ai": A_t_ai.copy(),
                 "M_t_ai": M_t_ai.copy(),
+                "M_t_ai_model": M_t_ai_model.copy(),
                 "Q_t_ai": Q_t_ai,
                 "winner_option": winner_option,
                 "provider": ai_payload.get("provider", ""),
@@ -400,6 +411,7 @@ def run_single_subject_simulation(
                 "final_reason": final_reason, "final_round": final_round, "final_preference": final_preference,
                 "cumulative_strength": cumulative_strength.copy(), "done": done,
                 "rng_state": None if rng is None else rng.bit_generator.state,
+                "fixed_ai_evaluation": None if fixed_ai_evaluation is None else fixed_ai_evaluation.copy(),
             })
         if done:
             break

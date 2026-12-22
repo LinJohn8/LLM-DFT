@@ -335,6 +335,7 @@ _RUN_PROFILE_VALUE_ZH = {
     "human_only": "人类基线",
     "attention_only": "仅注意力路径",
     "evaluation_only": "仅评价修正路径",
+    "dynamic_attention_fixed_evaluation": "动态注意力＋固定AI评价",
     "full_ai": "完整AI路径",
     "engineering": "工程稳定版",
     "paper": "论文同构版",
