@@ -305,9 +305,10 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
         ledger.mark_interrupted_requests()
         ledger.unknown_policy = recovery["unknown_request_policy"]
         atomic_json(identity_path, {"run_id": ledger.run_id, "identity": identity})
+        global_budget_stop = threading.Event()
         if config["provider"]["provider_type"] != "multi":
             return _capture_fixed(config, plan, destination, protocol, config["experiment"].get("model_label"),
-                                  ledger, resume, allow_live, coverage)
+                                  ledger, resume, allow_live, coverage, global_budget_stop)
         specs = [(name, {k: v for k, v in spec.items() if k != "enabled"})
                  for name, spec in config["provider"]["models"].items() if spec.get("enabled", True)]
 
@@ -320,18 +321,25 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
             except ValueError as exc:
                 return {"stop_reason": "provider_failure", "reason": str(exc), "failed": 1}
             path = destination.with_name(f"{destination.stem}-{digest(name)[:12]}{destination.suffix}")
-            return _capture_fixed(child, plan, path, protocol, name, ledger, resume, allow_live, coverage)
+            return _capture_fixed(child, plan, path, protocol, name, ledger, resume, allow_live, coverage,
+                                  global_budget_stop)
 
         models = {}
         for (name, _), result in run_jobs(specs, model_capture, len(specs) if parallel else 1, ledger.stop_event):
             models[name] = result
             if _stops_run(result.get("stop_reason"), result.get("budget_scope")):
                 ledger.stop_event.set()
-        summary = destination.with_suffix(destination.suffix + ".budget")
-        ledger.write_reports(summary, plan["capture_budget"], execution_mode="signal_bank_replay", phase="capture")
-        reason = next((item["stop_reason"] for item in models.values() if item.get("stop_reason")), None)
+        reason = ("budget_exhausted" if global_budget_stop.is_set() else
+                  next((item["stop_reason"] for item in models.values() if item.get("stop_reason")), None))
+        usage = ledger.usage_snapshot()
         result = {"models": models, "execution_mode": "signal_bank_replay", "phase": "capture",
-                  "stop_reason": reason, "failed": sum(item.get("failed", 0) for item in models.values())}
+                  "stop_reason": reason, "failed": sum(item.get("failed", 0) for item in models.values()),
+                  "request_count": usage.get("requests", 0), "failed_request_count": usage.get("failed", 0)}
+        if global_budget_stop.is_set():
+            result["budget_scope"] = "global"
+        summary = destination.with_suffix(destination.suffix + ".budget")
+        ledger.write_reports(summary, plan["capture_budget"], execution_mode="signal_bank_replay", phase="capture",
+                             stop_reason=reason, budget_scope=result.get("budget_scope"))
         if reason is None and len(models) == len(specs):
             target = destination.with_suffix(destination.suffix + ".replay.json")
             replay = {}
@@ -350,7 +358,7 @@ def _capture(config, plan, destination, protocol, execute, allow_live, resume):
         return result
 
 
-def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, allow_live, coverage):
+def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, allow_live, coverage, global_budget_stop):
     from dataclasses import replace
     from .config import SimulationConfig
     from .experiment_runner import _provider, atomic_json, initial_provider_state, scientific_config
@@ -466,6 +474,7 @@ def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, a
             if isinstance(error, BudgetExhausted):
                 stop, scope = "budget_exhausted", error.scope
                 if scope == "global":
+                    global_budget_stop.set()
                     ledger.stop_event.set()
             elif isinstance(error, UnknownRequest):
                 failures += 1
@@ -475,6 +484,8 @@ def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, a
                 failures += 1
             elif isinstance(error, ModelPaused):
                 stop, scope = "model_paused", "model"
+            elif isinstance(error, RunStopped) and global_budget_stop.is_set():
+                stop, scope = "budget_exhausted", "global"
             else:
                 stop = stop or ("interrupted" if isinstance(error, KeyboardInterrupt) else "user_cancelled")
                 ledger.stop_event.set()
@@ -484,7 +495,10 @@ def _capture_fixed(config, plan, destination, protocol, label, ledger, resume, a
     if model in ledger.paused_models and stop is None:
         stop, scope = "model_paused", "model"
     if count < planned_records and stop is None:
-        stop = "user_cancelled" if ledger.stop_event.is_set() else "incomplete_bank"
+        if global_budget_stop.is_set():
+            stop, scope = "budget_exhausted", "global"
+        else:
+            stop = "user_cancelled" if ledger.stop_event.is_set() else "incomplete_bank"
     result = {**metadata, "execution_mode": "signal_bank_replay", "phase": "capture",
               "stop_reason": stop, "budget_scope": scope, "failed": failures}
     if count:

@@ -173,3 +173,33 @@ class ParallelResearchTest(unittest.TestCase):
                     self.assertEqual(item["execution_mode"], "signal_bank_replay")
                     self.assertTrue({"W_next", "M_next", "U", "S", "V", "P"} <= item["trajectory"][0].keys())
                 self.assertEqual(read_request_events(root / "run")[0], {})
+
+    def test_capture_reports_global_request_cap_when_retries_are_blocked(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = config_for(root, 2)
+            config["execution_mode"] = "signal_bank_replay"
+            config["budget"]["max_global_tokens"] = 100_000
+            config["signals"] = {"destination": str(root / "bank.jsonl"), "protocol": "constant_reference"}
+            for spec in config["provider"]["models"].values():
+                spec["format_retries"] = 1
+            started = Barrier(10, timeout=15)
+
+            def generate(**_):
+                started.wait()
+                response = fake_response(USAGE)
+                response.choices[0].message.content = "invalid JSON"
+                return response
+
+            with patch.dict("os.environ", {"OFFLINE_TEST_KEY": "mock"}), patch(
+                    "openai.OpenAI", return_value=fake_client(generate)):
+                result = capture(config, execute=True, allow_live=True)
+            self.assertEqual(result["stop_reason"], "budget_exhausted")
+            self.assertEqual(result["budget_scope"], "global")
+            self.assertEqual((result["request_count"], result["failed_request_count"]), (10, 10))
+            self.assertEqual(len(result["models"]), 5)
+            self.assertTrue(all(report["stop_reason"] == "budget_exhausted" for report in result["models"].values()))
+            self.assertNotIn("replay_models_file", result)
+            budget = json.loads((root / "bank.jsonl.budget" / "budget_actual.json").read_text(encoding="utf-8"))
+            self.assertEqual(budget["stop_reason"], "budget_exhausted")
+            self.assertEqual(budget["budget_scope"], "global")
